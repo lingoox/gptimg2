@@ -1,0 +1,332 @@
+# gptimg2 v1 —— 生图网关 + 多账号池自动续航（设计）
+
+> 状态：**设计稿，待用户逐项确认**。
+> 日期：2026-12-03
+> 起点：`D:\lingoox_workspace\gptrgtry` 的 `worktree-feature+p2-imgapi-fingerprint-templates` 分支（比 master 多 471 个 commit）。
+
+---
+
+## 1. 背景
+
+`gptrgtry` 已经把「纯协议注册 / 登录 / 生图」三件事跑通了，并且把生图核心（`internal/imgapi`）、账号池（`internal/pool`）、网关层（`internal/gateway`）、访问令牌（`internal/token`）、用量落库（`internal/usage`）全都写完并测绿。
+
+但**没有可运行的网关入口**（`cmd/gateway` 不存在），也**没有账号入场的通路**（没有把账号清单导进池子的命令）。这两块是「库」到「服务」之间的最后一步。
+
+`gptimg2` 是一个**新仓库**：把这些已验证的库搬过来，补齐入口与编排，做成一个能长期跑的服务。
+
+### 1.1 从 gptrgtry 搬什么
+
+| 类别 | 包 | 规模 |
+|---|---|---|
+| **搬** | `browserfp` `fingerprint` `prooftoken` `turnstile` `so` `sentinel` `httpclient`(+`bogdanfinn`) `pkce` `totp` `auth` `proxy` `util` `imgapi` `pool`(+`sqlite`/`errmap`/`imgquota`/`authrefresh`) `token` `usage` `register` `mailbox`(+`mailclient`) | ≈ 43k 行（含测试） |
+| **不搬** | `cmd/regtest`（gptrgtry 自己的测试 CLI，与服务无关） | — |
+| **新写** | `internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
+
+> `register` + `mailbox` 这轮补进来 —— 注册流程需要邮箱验证码（`mailbox` 走第三方邮件服务）。
+
+**搬运时的机械改动**（不涉及设计，只涉及文本）：
+
+- 模块名 `gptrgtry` → `gptimg2`；所有 import 路径 `gptrgtry/internal/…` → `gptimg2/internal/…`；
+- `go.mod` 重写：外部依赖只剩 `github.com/bogdanfinn/fhttp`、`github.com/bogdanfinn/tls-client`、`github.com/google/uuid`（`tiktoken-go` 若无人用则去掉）；
+- 拷进来的文件保持**原样**，不重排、不重构 —— 搬进来的第一件事是「测试全绿」，不是「顺手改好」。
+
+### 1.2 新仓库的一个白捡好处
+
+新仓库从零 `git init`，**不继承 gptrgtry 那 6 个含真实凭据的历史提交**。
+gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里直接消失（改密码仍建议做，但不影响新仓库）。
+
+---
+
+## 2. 范围
+
+### 2.1 v1 包含
+
+| 阶段 | 内容 |
+|---|---|
+| **0 · 底座** | 搬包 → 新模块；`cmd/gptimg2` 骨架；配置文件；`internal/app` 装配层；`serve` 能起来 |
+| **1 · 账号入场** | 注册 + 登录 + 粘性出口 + 指纹固定 → 落库。**「一号一 IP 一 指纹」的契约在这一步立住** |
+| **2 · 生图闭环** | 队列取号 → 单图 → 网关对外 → 多图拆分 → usage → 额度巡检 + 续期 worker |
+| **3' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 |
+
+### 2.2 v1 不包含（但技术方案已探明，见 §9）
+
+分布式控制面（P5）· 改图 / 图生图（参考图上传）· 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端
+
+---
+
+## 3. 核心契约：一号一 IP 一 指纹
+
+这是整个系统的地基。**账号一旦进入系统，身份就固定下来，后续所有操作都基于同一份身份。**
+
+| 维度 | 绑定物 | 存放位置 |
+|---|---|---|
+| 出口 IP | 粘性网关的**身份**（`platform.account` 或 v6 的 `s-<hash>`） | `accounts.proxy_url` + `accounts.proxy_identity` |
+| 浏览器画像 | 指纹**模板 id**（append-only，8~12 条） | `accounts.fingerprint_id` |
+| 设备标识 | **每号唯一的 `device_id`** | `accounts.device_id`（UNIQUE） |
+| 会话标识 | 每号唯一的 `session_id`（≠ device_id） | `accounts.session_id` |
+
+### 3.1 三条铁律
+
+1. **模板可以共用，`device_id` 绝不能共用。** `device_id` 进 25 字段 `[14]`、`oai-device-id` 头、`oai-did` cookie、sentinel 请求体的 `id`。两个号共用一个 device_id = 「同一台机器登了两个号」，比共用指纹严重得多。
+2. **模板 id append-only**：改一条 = 新增一条新 id。改了老模板 → 已绑定的老账号指纹跟着变 → 同一账号注册一套、生图另一套 —— 比指纹随机更可疑。
+3. **出口身份由账号派生**（`sha256(email)` 前 12 位），不是随机 —— 重试同一个号必须落回同一个出口。
+
+### 3.2 指纹模板库
+
+`internal/browserfp/templates.go`（已存在，append-only）。构造时逐条断言自洽：
+
+- UA 平台 ↔ `navigator.platform`（`Windows NT` → `Win32`）
+- 语言 ↔ 时区 ↔ 时区偏移（`zh-CN` → `Asia/Shanghai`）
+- WebGL vendor ↔ renderer 成对
+- 硬件档位（`DeviceMemory`/`HardwareConcurrency`/`JSHeapSizeLimit`）合理
+
+**注册域与生图域用同一个模板的 UA**：`internal/auth` 的 `Config.UserAgent` 传模板 UA，而不是它默认的 Chrome/146 硬编码 —— 否则注册是一套浏览器、生图是另一套。
+
+---
+
+## 4. 代理库
+
+`internal/proxy` 已有 `FileProvider`（池文件）、`APIProvider`（池 API）、`StickyProvider`（粘性网关）。v1 只需要把**粘性网关**这一路做扎实。
+
+### 4.1 两种粘性后端，同一个客户端接口
+
+| 后端 | 形态 | 身份怎么表达 |
+|---|---|---|
+| **resin 式** | 一个网关入口，平台 + 账号 + 口令 | 用户名 = `Platform.Account`，口令 = 网关 token |
+| **v6-proxy 式** | 本机 HTTP 代理端口，后端是 IPv6 段 | 用户名 = `s-<sha256前12位>`，口令固定，服务端按用户名哈希映射到段内一个 IPv6 |
+
+两者在客户端是**同一个接口**（`StickyProvider`）：身份进用户名、口令固定 ⇒ 同一个身份永远落回同一个出口。差别只在用户名模板，服务端实现不同。
+
+⇒ v1 真正要写的增量只有一处：**身份模板**（`StickyConfig` 已有 `{platform}` / `{account}` 两种占位，再加 v6 式的 `s-{account}` 形态）。出口探活（`Prober`）与跨进程去重（`state.go`）**已存在**，直接用。
+
+### 4.2 纪律
+
+- **必须走代理**：直连 `auth.openai.com` / `chatgpt.com` 必 403。
+- **代理地址写错会静默直连** ⇒ 每次装配都要断言 `GetProxy() == 期望值`，否则「一号一出口」的前提就破了而表面看着正常。
+- **IPv6 出口也是出口**，风控不区分 v4/v6，一样会被批量停用。
+- 出口 IP 在**拿到 token 的那一刻**就要记账，不能等整条流程跑完。
+
+---
+
+## 5. 账号入场
+
+### 5.1 两种清单格式，都支持
+
+```
+# A. 分隔符格式（沿用 gptfree.txt 的写法）
+email----password----totp_secret
+
+# B. JSONL
+{"email":"...","password":"...","totp_secret":"..."}
+```
+
+### 5.2 入场流程（每个号串行）
+
+```
+读清单 → 解析一行
+  → 派生出口身份（sha256(email)）→ 拿到该号的固定出口 URL
+  → 分配指纹模板（轮询）+ 生成唯一 device_id
+  → 登录 auth.openai.com：密码 → TOTP MFA → access_token + refresh_token
+  → 组装 pool.ImportRecord → pool.Importer.Import（一个事务）
+失败只记这一行，不中断整批
+```
+
+**注册路径**（`register` + `mailbox`）产出同样的 `device_id` + 指纹模板 id，落进注册清单（manifest），后续导入时复用 —— 保证「注册那台设备」和「生图那台设备」是同一台。
+
+### 5.3 三个必须写进注释的坑
+
+1. **不能反复登录同一个号** —— 二次登录会吊销前一次 session 的 token。存活巡检只能走 refresh 探针。
+2. **refresh token 每次使用都会轮换** —— 调用方必须用返回的新值覆盖旧值，丢了就等于账号死了。
+3. **`device_id` 每号唯一**，模板可共用。
+
+---
+
+## 6. 队列与取号语义
+
+### 6.1 队列
+
+**一个账号同一时刻只被一个请求持有。** 取号 = `pool.Scheduler.Acquire(ctx, candidates)`，用完 `Release(lease, trigger, params)` 按状态机落状态。
+
+- **多图**：控制层把 1 个 n 图请求拆成 **n 个单图请求**，分发给 n 个**不同**的账号（一次请求不重复用号）。
+- 代价：**n 倍额度消耗**，延迟取 max 而非 avg。
+- 并发上界 = `min(用户设的并发上限, 当前可用账号数)`；常驻内存账号数 = 并发 × 2~3。
+
+### 6.2 HTTP client 生命周期：**per-account，不做全局池**
+
+| 理由 | 说明 |
+|---|---|
+| cookie jar 是账号态 | 混用就是串号 |
+| uTLS 画像绑定模板 | 一个 client 一套 TLS 指纹，中途不能换 |
+| 代理绑定账号 | 混用会串出口 |
+| 数量天然有界 | 常驻号数 = 并发 × 2~3 ⇒ 同时最多就这么多 client |
+
+补充：
+
+- 一个 client 同一时刻只服务一个请求（账号独占），但**连接跨请求复用**（keep-alive）—— 否则每次重做 TLS 握手，又慢又像机器人。
+- ⇒ 在 `pool.Loader` 上加一对回调：**装载号时建 client，换出号时销 client**。
+  `imgapi.New()` 现在每次都新建 `bogdanfinn.NewStdClient()`，必须加一层 per-account client 缓存，否则等于每请求换指纹。
+
+---
+
+## 7. 网关对外
+
+### 7.1 端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/images/generations` | OpenAI 兼容生图（`model`/`prompt`/`n`/`size`） |
+| GET | `/v1/usage` | 按 token 查用量（次数 / 当天 / 7 天 / 30 天） |
+| GET | `/healthz` | 账号池状态：各状态计数、可用号数、总额度分布 |
+| — | `/` (控制台) | 内嵌静态页，见 §10 |
+
+### 7.2 行为
+
+| 项 | 决定 |
+|---|---|
+| 返回 | 默认 `b64_json`；请求带 `mode=url`（或配置开启）时落盘返 URL（目录 `data/images/`，表里存路径） |
+| 多图 | `n>1` → 拆 n 个单请求 → 分发 n 个号 → 聚合 |
+| 鉴权 | Bearer 访问令牌；令牌不对 → **401** |
+| 限流 | 令牌桶，按 token id 计桶；超限 → **429** + `Retry-After` |
+| 白名单 | 来源 IP；不在 → **403** |
+| 池空 | **直接 503** + `Retry-After`，不排队 |
+| 参数错 | **400** |
+
+### 7.3 对外错误码表
+
+| 情况 | 对外码 | 内部类别 | 账号动作 |
+|---|---|---|---|
+| 策略拒绝（正文文案） | 400 | `ErrContentPolicy` | **不动账号**（换号是错的） |
+| 额度用完（正文文案） | 429 | `ErrQuotaExhausted` | → `quota_exhausted`，记 `reset_at` |
+| 上游 429 | 429 | `ErrRateLimited` | → `cooldown`，记 `retry_after` |
+| 上游 401 | 502 | `ErrUnauthorized` | → `need_refresh`，后台续期 |
+| 上游 403 | 502 | `ErrForbidden` | → `suspect` +1，超阈值 → `banned` |
+| 上游 5xx / 网络错 | 502 | transient | 换号，状态不变 |
+| 令牌不对 | 401 | — | — |
+| 白名单不过 | 403 | — | — |
+| 限流超限 | 429 | — | — |
+| 池空 | 503 | — | — |
+| 请求不合法 | 400 | — | — |
+
+⚠️ **额度识别必须排在策略识别之前** —— 上游「额度用完」和「策略拒绝」都是 **HTTP 200 + 普通 assistant 消息**，靠文案区分。magpie 踩过：泛化短语（「不能生成」）会把额度耗尽误判成策略拒绝。
+
+---
+
+## 8. 后台 worker（自动续航）
+
+```
+serve:
+  打开 SQLite → 装配 Scheduler / gateway.Server / token.Service / usage.Store
+    ├─ worker 1  额度巡检    pool.QuotaChecker     每 N 分钟刷 image_gen 额度（不消耗次数）
+    ├─ worker 2  续期        authrefresh.RefreshWorker  need_refresh → 续期成功回池 / 失败标 dead
+    └─ worker 3  到期回池    pool.ExpiryScanner    额度到期、冷却到期 → 自动回 fresh
+```
+
+> worker 3 **不打上游**（纯本地状态扫描），它是状态机的一部分 —— `quota_exhausted` 的号总得有人把它放回池子。
+> 用户未单独勾选它，但缺了它额度到期后号就永远出不来，故随 v1 一起做。
+
+**续航链路**：请求遇 401 → 号转 `need_refresh` → worker 2 续期成功转 `fresh` → 回池可用。
+额度用尽 → 转 `quota_exhausted`（记 `reset_at`）→ worker 1 刷到新额度 / worker 3 到期回池。
+
+**额度不写死**：free 套餐实测 5~25 张/天（不是一个定值），一律按 `conversation/init` 读到的 `remaining` / `reset_after` 算。
+
+---
+
+## 9. 参考图上传（v1 不做，方案已探明）
+
+**上游不是 multipart，是三步**：
+
+| 步 | 端点 | 内容 |
+|---|---|---|
+| 1 | `POST /backend-api/files` | JSON：`file_name` / `file_size` / `use_case:"multimodal"` / `mime_type` / `store_in_library` / `library_persistence_mode` / `width` / `height` → `{file_id, upload_url}` |
+| 2 | `PUT upload_url` | **裸字节**；头 `X-Ms-Blob-Type: BlockBlob`、`X-Ms-Version: 2020-04-08`、`Content-Type: image/png`、`Origin/Referer: https://chatgpt.com` |
+| 3 | `POST /backend-api/files/{file_id}/uploaded` | body `{}` |
+
+**引用**：用户消息 `content_type:"multimodal_text"`，parts = `{"content_type":"image_asset_pointer","asset_pointer":"file-service://{file_id}","width":…,"height":…,"size_bytes":…}` + 文本（**图片在前，提示词在后**）；另带 `metadata.attachments[]`。
+
+**两个硬约束**：
+
+1. `prepare` 请求体要带 `attachment_mime_types`（排序去重）和 `prepare_image_upload_ids`，后者**最多 2 个**，≥3 直接 **422** ⇒ **一次最多 2 张参考图**。
+2. 步 2 是单次 `Put Blob`（非分块），**必须先知道 `file_size`** ⇒ 步 1 的 JSON 里就要填长度。
+
+**pipe 方案（省 VPS 内存）**：
+
+```
+客户端 multipart → 网关落临时文件（拿到长度）→ 步1 声明长度 → 步2 从文件流式 PUT → 删临时文件
+```
+
+内存占用与图片大小无关；代价是磁盘 IO + 上传失败不能原地重试（字节已流走，需要重传文件）。
+
+**没有编辑专用模型**：改图和生图都是 `system_hints:["picture_v2"]` + `model:"auto"`（`gpt-image-2` 在上游就是 `auto`），区别只在用户消息带不带 `image_asset_pointer`。
+
+**多图 × 参考图的未决点**：拆成 n 个子请求后，参考图要传 n 次。`file_id` 能否跨请求复用（`prepare_image_upload_ids` 暗示它是 prepare 级的）**未实测**。保守设计：一次请求内上传一次；n 图场景上传 n 次。
+
+**参考实现**：`new_aurora/internal/chatgpt/files.go`（三步上传）+ `sse.go`（`GeneratePictureConversationImagesWithReferences`）；
+最权威的抓包记录：`_research/chatgpt2api/docs/upstream-capture-2026-11-16.md`（§image-edit 段）。
+
+---
+
+## 10. 控制台（最小版）
+
+**形态**：Go `embed` 把静态页打进二进制，JSON API 驱动，**无前端构建、无 npm**。管理接口用访问令牌鉴权。
+
+**页面**：
+
+| 页面 | 内容 |
+|---|---|
+| 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / 最近错误 |
+| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 |
+| 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
+| API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量 |
+| 健康 | 各状态计数、可用号数、worker 最近一轮结果 |
+
+**加账号是长耗时**（登录 ~10~20s + MFA）⇒ 提交后立刻返回任务 id，页面轮询状态，不能同步阻塞 HTTP 请求。
+
+---
+
+## 11. 配置
+
+`config/gateway.yaml` + 环境变量覆盖（`${ENV}` 引用敏感项）：
+
+```yaml
+server:   { port: 8080, public_base: "" }
+storage:  { sqlite: "./data/gptimg2.db", images_dir: "./data/images" }
+accounts: { list: "./data/accounts.txt", format: "auto" }   # auto | sep | jsonl
+proxy:
+  mode: sticky                 # sticky | file | api
+  sticky: { url: "http://127.0.0.1:33300", platform: "US", token: "${PROXY_TOKEN}" }
+  identity_template: "{platform}.{account}"   # 或 "s-{account}"（v6 式）
+limits:  { rate: 2, burst: 5 }                # 令牌桶：每秒补充 / 桶容量
+whitelist: { mode: "off", cidrs: [] }
+quota:   { check_interval: "120m", refresh_interval: "30m" }
+pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
+```
+
+敏感项（代理口令、网关 token、管理密钥）只走环境变量，**不落配置文件、不进日志、不进错误文本**。
+
+---
+
+## 12. 测试策略
+
+- **全离线**：`httptest` 假服务器，任何测试不许打 `chatgpt.com`。
+- **搬过来的包原样跑既有测试**（≈43k 行里含大量测试），这是搬运正确性的主要保证。
+- 新写部分的覆盖点：清单解析（两种格式）· 入场流程（假 auth 服务）· 装配层 · HTTP 路由与错误码表 · usage 查询 · 控制台 API · 配置解析。
+- **凭据卫生**：测试只用占位值（`test-access-token`）；错误文本里不回显 token / cookie / 邮箱。
+
+---
+
+## 13. 风险与未实测项
+
+| # | 风险 | 缓解 |
+|---|---|---|
+| R1 | **纯协议注册出来的号寿命 13 分钟 ~ 6 小时**（风控回溯停用） | 池子里以**存量可用号**为主，注册只是补充；控制台要能一眼看出号的状态与存活时间 |
+| R2 | **一号一出口的货源还没到手**（resin / IPv6 段） | 代理库先做扎实，配置留好；没货源时用代理池文件顶 |
+| R3 | **一个出口承载多个号生图会不会被关联** —— 未实测 | 控制台记录每号的出口；先小规模验证 |
+| R4 | `file_id` 跨请求复用未实测 | 保守：一次请求上传一次 |
+| R5 | `internal/so` 的 VM 未解（`so: vm unresolved`） | auth 域可跳过 so；chat 域实测能过（2026-12-01 实测通过） |
+| R6 | **真实账号端到端验收从未做过**（gptrgtry 的 `P2-7` 至今是 human 卡） | v1 验收必须真跑一次：登录 → 导入 → 生图 → 下载 PNG |
+
+---
+
+## 14. 明确不做（v1）
+
+分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展
