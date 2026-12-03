@@ -101,7 +101,8 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 分配层（管理，回答「谁用哪条」）
   └─ Allocator: Allocate(email) / Release(email) / List()
        ├─ EmailAllocator  粘性型（动态生成）：email → 身份 → URL，同号永远同出口
-       └─ FileAllocator   静态型的管理版：分配、标记失效、列出绑定   ← 新增
+       └─ FileAllocator   静态型的管理版：顺序发牌，绑定落账号行   ← 新增
+       ⚠️ **多源有序降级**：来源是一个**有序列表**，前一个源不可用就退到下一个
 
 取用层（已有）：Pool —— 探活 + 出口 IP 去重 + 跨进程状态
 ```
@@ -115,40 +116,41 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 
 两者在客户端是**同一个接口**（身份进用户名、口令固定 ⇒ 同一个身份永远落回同一个出口）。差别只在身份模板，服务端实现不同。
 
-### 4.2 动态生成：配置给全字段
+### 4.2 多源有序：ipv6 优先，resin 备用
 
-`resin` 和 `ipv6` 各自是**一块完整的配置**，不是「模式 + 一个模板字符串」：
+来源不是「二选一」，而是**一个有序列表**。分配时按顺序试，前一个源不可用（段没配好 / 探不通 / 分配不到）就退到下一个。
 
 ```yaml
 proxy:
-  mode: resin                # resin | ipv6 | file | api
-  resin:
-    url: "http://127.0.0.1:33300"   # 网关入口
-    platform: "US"                   # resin 的平台名，进身份 {platform}.{account}
-    token: "${RESIN_TOKEN}"          # 网关口令
-  ipv6:
-    url: "http://127.0.0.1:33300"    # v6-proxy 本机端口
-    token: "${V6_TOKEN}"             # 固定口令，靠用户名区分出口
-    # 身份 = "s-" + sha256(email) 前 12 位；服务端按用户名哈希映射到段内一个 IPv6
-  file:
-    path: "./data/proxies.txt"
-  api:
-    url: "..."                       # 池 API
+  sources:
+    - type: ipv6                       # 优先
+      url: "http://127.0.0.1:33300"    # v6-proxy 本机端口
+      token: "${V6_TOKEN}"             # 固定口令，靠用户名区分出口
+      # 身份 = "s-" + sha256(email) 前 12 位；服务端按用户名哈希映射到段内一个 IPv6
+    - type: resin                      # 备用
+      url: "http://127.0.0.1:33300"    # 网关入口
+      platform: "US"                   # 进身份 {platform}.{account}
+      token: "${RESIN_TOKEN}"          # 网关口令
+    - type: file                       # 静态候选池（只读）
+      path: "./data/proxies.txt"
 ```
 
 ⚠️ **`token` 一律走环境变量**，配置文件里只写 `${VAR}`。
 
-### 4.3 文件型：只读文件，状态落库
+⚠️ **resin 的 `platform` 是单个值，只透传** —— resin 的 ip 区域（节点组）在 **resin 自己的管理页面**里配置，我们这边**动不了、也不该动**。
 
-**代理池文件是「候选池」，只读。** 分配关系、失效标记、绑定状态**全部落 SQLite**（账号表已有 `proxy_url` / `proxy_identity`）。
+### 4.3 文件型：只读，不建库存表
+
+**代理池文件是「候选池」，只读。** v1 **不新建 `proxy_entries` 之类的库存表**：
 
 | 动作 | 落在哪 |
 |---|---|
 | 分配一条代理给账号 | DB：账号行的 `proxy_url` / `proxy_identity` |
-| 标记某条代理失效 | DB：代理条目表（新增一张 `proxy_entries`） |
-| 列出全部条目与绑定状态 | DB |
-| 回收（账号死了释放代理） | DB |
-| 控制台增删代理条目 | ❌ **不做** —— 文件不写回 |
+| 「这条代理给了哪些号」 | DB：反查账号表 `WHERE proxy_url = ?` |
+| 探不通的代理 | **不标记** —— `Pool.Next` 每次分配时探活，探不通就跳过继续找下一条 |
+| 控制台增删代理条目 | ❌ 不做 —— 文件不写回 |
+
+**为什么不建库存表**：库存表唯一不可替代的价值是「控制台看得到代理池明细」+「坏代理不用反复探」，而前者是锦上添花、后者 `Pool.Next` 的既有行为已经覆盖（只是多重探几次）。不值得为它引入一张要跟文件同步状态的表。
 
 **为什么不写回文件**：多进程并发写会把清单写坏；服务崩了可能留下半个文件；格式演进后老文件读不回来。状态落库则天然有事务和并发控制。文件只当「外部提供的候选清单」这一份输入。
 
@@ -358,8 +360,7 @@ serve:
 | 页面 | 内容 |
 |---|---|
 | 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / 最近错误 |
-| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 |
-| 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
+| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 || 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
 | API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量 |
 | 健康 | 各状态计数、可用号数、worker 最近一轮结果 |
 
@@ -376,18 +377,16 @@ server:   { port: 8080, public_base: "" }
 storage:  { sqlite: "./data/gptimg2.db", images_dir: "./data/images" }
 accounts: { list: "./data/accounts.txt", format: "auto" }   # auto | sep | jsonl
 proxy:
-  mode: resin                 # resin | ipv6 | file | api
-  resin:
-    url: "http://127.0.0.1:33300"    # 网关入口
-    platform: "US"                   # 进身份 {platform}.{account}
-    token: "${RESIN_TOKEN}"          # 网关口令
-  ipv6:
-    url: "http://127.0.0.1:33300"    # v6-proxy 本机端口
-    token: "${V6_TOKEN}"             # 固定口令，靠用户名区分出口
-  file:
-    path: "./data/proxies.txt"       # 只读候选池
-  api:
-    url: "..."                       # 池 API
+  sources:                       # 有序列表：ipv6 优先，resin 备用
+    - type: ipv6
+      url: "http://127.0.0.1:33300"
+      token: "${V6_TOKEN}"
+    - type: resin
+      url: "http://127.0.0.1:33300"
+      platform: "US"
+      token: "${RESIN_TOKEN}"
+    - type: file
+      path: "./data/proxies.txt"        # 只读候选池
 limits:  { rate: 2, burst: 5 }                # 令牌桶：每秒补充 / 桶容量
 whitelist: { mode: "off", cidrs: [] }
 quota:   { check_interval: "120m", refresh_interval: "30m" }
@@ -422,4 +421,4 @@ pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
 
 ## 14. 明确不做（v1）
 
-分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **把 `internal/queue` 接进账号池**（库先落地，接入另议）· **代理池文件写回**（只读，状态落库）
+分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **把 `internal/queue` 接进账号池**（库先落地，接入另议）· **代理池文件写回**（只读）· **代理库存表 `proxy_entries`**（不建，绑定关系从账号表反查）
