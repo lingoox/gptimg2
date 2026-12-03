@@ -517,9 +517,10 @@ serve:
 |---|---|
 | 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / 最近错误 |
 | 账号操作 | 禁用 / **解禁（先 refresh 探针验证 + 可换出口，再回池）** / 抹除（删行 + 抹 token）/ 重新导入换 token |
-| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 || 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
+| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 |
+| 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
 | API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量 |
-| 健康 | 各状态计数、可用号数、worker 最近一轮结果 |
+| 健康 | **内存队列水位（当前 / 目标）**、各状态计数、可用号数、worker 最近一轮结果 |
 
 **加账号是长耗时**（登录 ~10~20s + MFA）⇒ 提交后立刻返回任务 id，页面轮询状态，不能同步阻塞 HTTP 请求。
 
@@ -546,8 +547,14 @@ proxy:
       path: "./data/proxies.txt"        # 只读候选池
 limits:  { rate: 2, burst: 5 }                # 令牌桶：每秒补充 / 桶容量
 whitelist: { mode: "off", cidrs: [] }
-quota:   { check_interval: "120m", refresh_interval: "30m" }
-pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
+quota:   { check_interval: "120m", refresh_interval: "30m", expiry_scan_interval: "60s" }
+pool:
+  concurrency: 10               # 用户设的并发上界
+  resident_ratio: 3             # 队列水位 = 并发 × ratio
+  refill_interval: "1s"         # 补货器定时周期
+  refill_backoff_max: "30s"     # 补不到号时的退避上限
+  token_ttl_margin: "5m"        # token 剩余有效期低于此值 ⇒ 不进队列 / 不发出
+  import_concurrency: 2         # 批量导入的并发（每号一个出口）
 ```
 
 敏感项（代理口令、网关 token、管理密钥）只走环境变量，**不落配置文件、不进日志、不进错误文本**。
