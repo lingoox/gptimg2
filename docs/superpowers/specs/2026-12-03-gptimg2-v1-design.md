@@ -20,7 +20,7 @@
 |---|---|---|
 | **搬** | `browserfp` `fingerprint` `prooftoken` `turnstile` `so` `sentinel` `httpclient`(+`bogdanfinn`) `pkce` `totp` `auth` `proxy` `util` `imgapi` `pool`(+`sqlite`/`errmap`/`imgquota`/`authrefresh`) `token` `usage` `register` `mailbox`(+`mailclient`) | ≈ 43k 行（含测试） |
 | **不搬** | `cmd/regtest`（gptrgtry 自己的测试 CLI，与服务无关） | — |
-| **新写** | `internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
+| **新写** | `internal/queue`（通用队列库）`internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
 
 > `register` + `mailbox` 这轮补进来 —— 注册流程需要邮箱验证码（`mailbox` 走第三方邮件服务）。
 
@@ -46,7 +46,8 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 | **0 · 底座** | 搬包 → 新模块；`cmd/gptimg2` 骨架；配置文件；`internal/app` 装配层；`serve` 能起来 |
 | **1 · 账号入场** | 注册 + 登录 + 粘性出口 + 指纹固定 → 落库。**「一号一 IP 一 指纹」的契约在这一步立住** |
 | **2 · 生图闭环** | 队列取号 → 单图 → 网关对外 → 多图拆分 → usage → 额度巡检 + 续期 worker |
-| **3' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 |
+| **3 · 两个库** | `internal/queue` 通用队列库（独立交付，账号池暂不接）· `internal/proxy` 扩成来源/分配/取用三层（`FuncProvider` + `FileAllocator` + resin/ipv6 配置块） |
+| **4' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 |
 
 ### 2.2 v1 不包含（但技术方案已探明，见 §9）
 
@@ -86,20 +87,73 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 
 ## 4. 代理库
 
-`internal/proxy` 已有 `FileProvider`（池文件）、`APIProvider`（池 API）、`StickyProvider`（粘性网关）。v1 只需要把**粘性网关**这一路做扎实。
+`internal/proxy` 分三层，v1 把这三层补齐。
+
+```
+来源层（只读，回答「有哪些代理」）
+  ├─ FileProvider   静态：文件里的一批            ← 已有
+  ├─ APIProvider    静态：远端拉一批              ← 已有
+  └─ FuncProvider   动态：func(ctx, identity) → 代理链接   ← 新增
+       ├─ resin 式：用户名 {platform}.{account}，口令 = 网关 token
+       └─ v6 式：  用户名 s-{sha256(email)前12}，服务端哈希映射到段内 IPv6
+                  ⚠️ 两者在客户端是**同一个接口**，只是身份模板不同
+
+分配层（管理，回答「谁用哪条」）
+  └─ Allocator: Allocate(email) / Release(email) / List()
+       ├─ EmailAllocator  粘性型（动态生成）：email → 身份 → URL，同号永远同出口
+       └─ FileAllocator   静态型的管理版：分配、标记失效、列出绑定   ← 新增
+
+取用层（已有）：Pool —— 探活 + 出口 IP 去重 + 跨进程状态
+```
 
 ### 4.1 两种粘性后端，同一个客户端接口
 
-| 后端 | 形态 | 身份怎么表达 |
-|---|---|---|
-| **resin 式** | 一个网关入口，平台 + 账号 + 口令 | 用户名 = `Platform.Account`，口令 = 网关 token |
-| **v6-proxy 式** | 本机 HTTP 代理端口，后端是 IPv6 段 | 用户名 = `s-<sha256前12位>`，口令固定，服务端按用户名哈希映射到段内一个 IPv6 |
+| 后端 | 形态 | 身份怎么表达 | 配置字段 |
+|---|---|---|---|
+| **resin 式** | 一个网关入口，平台 + 账号 + 口令 | 用户名 = `Platform.Account` | `url` `platform` `token` |
+| **v6-proxy 式** | 本机 HTTP 代理端口，后端是 IPv6 段 | 用户名 = `s-<sha256前12位>` | `url` `token` |
 
-两者在客户端是**同一个接口**（`StickyProvider`）：身份进用户名、口令固定 ⇒ 同一个身份永远落回同一个出口。差别只在用户名模板，服务端实现不同。
+两者在客户端是**同一个接口**（身份进用户名、口令固定 ⇒ 同一个身份永远落回同一个出口）。差别只在身份模板，服务端实现不同。
 
-⇒ v1 真正要写的增量只有一处：**身份模板**（`StickyConfig` 已有 `{platform}` / `{account}` 两种占位，再加 v6 式的 `s-{account}` 形态）。出口探活（`Prober`）与跨进程去重（`state.go`）**已存在**，直接用。
+### 4.2 动态生成：配置给全字段
 
-### 4.2 纪律
+`resin` 和 `ipv6` 各自是**一块完整的配置**，不是「模式 + 一个模板字符串」：
+
+```yaml
+proxy:
+  mode: resin                # resin | ipv6 | file | api
+  resin:
+    url: "http://127.0.0.1:33300"   # 网关入口
+    platform: "US"                   # resin 的平台名，进身份 {platform}.{account}
+    token: "${RESIN_TOKEN}"          # 网关口令
+  ipv6:
+    url: "http://127.0.0.1:33300"    # v6-proxy 本机端口
+    token: "${V6_TOKEN}"             # 固定口令，靠用户名区分出口
+    # 身份 = "s-" + sha256(email) 前 12 位；服务端按用户名哈希映射到段内一个 IPv6
+  file:
+    path: "./data/proxies.txt"
+  api:
+    url: "..."                       # 池 API
+```
+
+⚠️ **`token` 一律走环境变量**，配置文件里只写 `${VAR}`。
+
+### 4.3 文件型：只读文件，状态落库
+
+**代理池文件是「候选池」，只读。** 分配关系、失效标记、绑定状态**全部落 SQLite**（账号表已有 `proxy_url` / `proxy_identity`）。
+
+| 动作 | 落在哪 |
+|---|---|
+| 分配一条代理给账号 | DB：账号行的 `proxy_url` / `proxy_identity` |
+| 标记某条代理失效 | DB：代理条目表（新增一张 `proxy_entries`） |
+| 列出全部条目与绑定状态 | DB |
+| 回收（账号死了释放代理） | DB |
+| 控制台增删代理条目 | ❌ **不做** —— 文件不写回 |
+
+**为什么不写回文件**：多进程并发写会把清单写坏；服务崩了可能留下半个文件；格式演进后老文件读不回来。状态落库则天然有事务和并发控制。文件只当「外部提供的候选清单」这一份输入。
+
+### 4.4 纪律
+
 
 - **必须走代理**：直连 `auth.openai.com` / `chatgpt.com` 必 403。
 - **代理地址写错会静默直连** ⇒ 每次装配都要断言 `GetProxy() == 期望值`，否则「一号一出口」的前提就破了而表面看着正常。
@@ -165,6 +219,36 @@ email----password----totp_secret
 - 一个 client 同一时刻只服务一个请求（账号独占），但**连接跨请求复用**（keep-alive）—— 否则每次重做 TLS 握手，又慢又像机器人。
 - ⇒ 在 `pool.Loader` 上加一对回调：**装载号时建 client，换出号时销 client**。
   `imgapi.New()` 现在每次都新建 `bogdanfinn.NewStdClient()`，必须加一层 per-account client 缓存，否则等于每请求换指纹。
+
+### 6.3 通用队列库 `internal/queue`（v1 新写）
+
+一个**通用、并发安全、与账号无关**的队列库。v1 先把库本身落地（带完整单测），**账号池暂不改** —— 等它跑稳了，再考虑拿它做「常驻号内存队列」（动态加载 n×2~3 时就不用每次查 SQLite）。
+
+```go
+package queue
+
+type Queue[T any] struct{ ... }
+
+func New[T any](cap int) *Queue[T]                          // cap<=0 = 无界
+func (q *Queue[T]) Push(item T) bool                        // 有界且满 ⇒ false
+func (q *Queue[T]) Pop() (T, bool)                          // 非阻塞
+func (q *Queue[T]) PopWait(ctx) (T, error)                  // 阻塞：等元素 / ctx 取消 / 关闭
+func (q *Queue[T]) PopIf(ctx, pred func(T) bool) (T, error) // 谓词取
+func (q *Queue[T]) Len() int
+func (q *Queue[T]) Close() error                             // 唤醒全部等待者
+```
+
+**语义取舍（库的立身之本）**：
+
+| 语义 | 决定 | 为什么 |
+|---|---|---|
+| 公平性 | 严格 FIFO，先来先到 | 不给号的人插队会饿死 |
+| 谓词取不丢件 | 不满足的元素进 pending 暂存，取到目标后**按原序放回队头** | 跳过一个冷却中的号不能把队列顺序搅乱 |
+| 关闭语义 | `Close()` 后 `PopWait` 返回 `ErrClosed`；`Push` 返回 false | 服务停机时不能有一堆请求永久挂着 |
+| 实现 | `mutex + sync.Cond`，**不用 channel** | 有界 + 谓词 + 关闭三件事用 channel 很难写干净 |
+| 泛型 | `Queue[T any]`，不绑账号 | 账号池、代理池、任务队列都能用 |
+
+**v1 不接进账号池** —— 现有 `pool.Scheduler.Acquire/Release`（SQLite 取号 + 租约）是已测绿的，v1 不动它。队列库先作为独立组件交付。
 
 ---
 
@@ -292,9 +376,18 @@ server:   { port: 8080, public_base: "" }
 storage:  { sqlite: "./data/gptimg2.db", images_dir: "./data/images" }
 accounts: { list: "./data/accounts.txt", format: "auto" }   # auto | sep | jsonl
 proxy:
-  mode: sticky                 # sticky | file | api
-  sticky: { url: "http://127.0.0.1:33300", platform: "US", token: "${PROXY_TOKEN}" }
-  identity_template: "{platform}.{account}"   # 或 "s-{account}"（v6 式）
+  mode: resin                 # resin | ipv6 | file | api
+  resin:
+    url: "http://127.0.0.1:33300"    # 网关入口
+    platform: "US"                   # 进身份 {platform}.{account}
+    token: "${RESIN_TOKEN}"          # 网关口令
+  ipv6:
+    url: "http://127.0.0.1:33300"    # v6-proxy 本机端口
+    token: "${V6_TOKEN}"             # 固定口令，靠用户名区分出口
+  file:
+    path: "./data/proxies.txt"       # 只读候选池
+  api:
+    url: "..."                       # 池 API
 limits:  { rate: 2, burst: 5 }                # 令牌桶：每秒补充 / 桶容量
 whitelist: { mode: "off", cidrs: [] }
 quota:   { check_interval: "120m", refresh_interval: "30m" }
@@ -309,7 +402,7 @@ pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
 
 - **全离线**：`httptest` 假服务器，任何测试不许打 `chatgpt.com`。
 - **搬过来的包原样跑既有测试**（≈43k 行里含大量测试），这是搬运正确性的主要保证。
-- 新写部分的覆盖点：清单解析（两种格式）· 入场流程（假 auth 服务）· 装配层 · HTTP 路由与错误码表 · usage 查询 · 控制台 API · 配置解析。
+- 新写部分的覆盖点：清单解析（两种格式）· 入场流程（假 auth 服务）· 装配层 · HTTP 路由与错误码表 · usage 查询 · 控制台 API · 配置解析 · **队列库的并发语义**（FIFO 公平、谓词取不丢件、关闭唤醒等待者、有界满时拒绝、并发 Push/Pop 无竞态）。
 - **凭据卫生**：测试只用占位值（`test-access-token`）；错误文本里不回显 token / cookie / 邮箱。
 
 ---
@@ -329,4 +422,4 @@ pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
 
 ## 14. 明确不做（v1）
 
-分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展
+分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **把 `internal/queue` 接进账号池**（库先落地，接入另议）· **代理池文件写回**（只读，状态落库）
