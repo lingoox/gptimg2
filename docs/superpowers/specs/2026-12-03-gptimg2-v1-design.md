@@ -20,7 +20,7 @@
 |---|---|---|
 | **搬** | `browserfp` `fingerprint` `prooftoken` `turnstile` `so` `sentinel` `httpclient`(+`bogdanfinn`) `pkce` `totp` `auth` `proxy` `util` `imgapi` `pool`(+`sqlite`/`errmap`/`imgquota`/`authrefresh`) `token` `usage` `register` `mailbox`(+`mailclient`) | ≈ 43k 行（含测试） |
 | **不搬** | `cmd/regtest`（gptrgtry 自己的测试 CLI，与服务无关） | — |
-| **新写** | `internal/queue`（通用队列库）`internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
+| **新写** | `internal/queue`（通用队列库）`internal/hotpool`（内存账号队列 + 补货器 + worker 通道）`internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
 
 > `register` + `mailbox` 这轮补进来 —— 注册流程需要邮箱验证码（`mailbox` 走第三方邮件服务）。
 
@@ -45,9 +45,9 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 |---|---|
 | **0 · 底座** | 搬包 → 新模块；`cmd/gptimg2` 骨架；配置文件；`internal/app` 装配层；`serve` 能起来 |
 | **1 · 账号入场** | 注册 + 登录 + 粘性出口 + 指纹固定 → 落库。**「一号一 IP 一 指纹」的契约在这一步立住** |
-| **2 · 生图闭环** | 队列取号 → 单图 → 网关对外 → 多图拆分 → usage → 额度巡检 + 续期 worker |
-| **3 · 两个库** | `internal/queue` 通用队列库（独立交付，账号池暂不接）· `internal/proxy` 扩成来源/分配/取用三层（`FuncProvider` + `FileAllocator` + resin/ipv6 配置块） |
-| **4' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 |
+| **2 · 热池与生图闭环** | `internal/queue` 通用队列库 → 内存账号队列（快照）→ 补货器 → 续期/退场 worker → 网关对外（多图拆分 + usage）→ 额度巡检 + 到期扫描 |
+| **3 · 代理库** | `internal/proxy` 扩成来源/分配/取用三层（`FuncProvider` + `FileAllocator` + resin/ipv6 有序多源） |
+| **4' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 / 禁用·解禁·抹除 |
 
 ### 2.2 v1 不包含（但技术方案已探明，见 §9）
 
@@ -178,12 +178,15 @@ email----password----totp_secret
 
 ### 5.2 入场流程（每个号串行）
 
+详见 §6.8。摘要：
+
 ```
 读清单 → 解析一行
-  → 派生出口身份（sha256(email)）→ 拿到该号的固定出口 URL
-  → 分配指纹模板（轮询）+ 生成唯一 device_id
+  → 分配出口（多源有序：ipv6 → resin → file）
+  → 分配指纹模板（轮询）+ 生成唯一 device_id（+ session_id）
   → 登录 auth.openai.com：密码 → TOTP MFA → access_token + refresh_token
-  → 组装 pool.ImportRecord → pool.Importer.Import（一个事务）
+  → 组装 pool.ImportRecord → pool.Importer.Import（一个事务）→ 落库为 fresh
+  → 补货器下一轮把它捞进内存队列
 失败只记这一行，不中断整批
 ```
 
@@ -197,34 +200,110 @@ email----password----totp_secret
 
 ---
 
-## 6. 队列与取号语义
+## 6. 账号池：内存热池 + SQLite 真源
 
-### 6.1 队列
+> ⚠️ 本节是 v1 的**核心模型**，与 gptrgtry 现有的 `pool.Scheduler`（每次取号查 DB + DB 租约）**设计不同**。
+> v1 采用**内存热池**：取号 = 出队，不查 DB；SQLite 是状态与凭据的**真源**，由补货器与 worker 异步维护。
 
-**一个账号同一时刻只被一个请求持有。** 取号 = `pool.Scheduler.Acquire(ctx, candidates)`，用完 `Release(lease, trigger, params)` 按状态机落状态。
+### 6.1 全景
 
-- **多图**：控制层把 1 个 n 图请求拆成 **n 个单图请求**，分发给 n 个**不同**的账号（一次请求不重复用号）。
-- 代价：**n 倍额度消耗**，延迟取 max 而非 avg。
-- 并发上界 = `min(用户设的并发上限, 当前可用账号数)`；常驻内存账号数 = 并发 × 2~3。
+```
+                     ┌──────────────────────────────────────┐
+                     │   内存账号队列（热池）                 │
+                     │   元素 = 账号快照(id/token/指纹/出口)    │
+                     │   水位目标 = 并发 × 2~3               │
+                     └──────────────────────────────────────┘
+                        ▲ 补货(从 SQLite 读)      │ 出队=领用
+                        │                        ▼
+   ┌────────────┐   定时器(1s)+事件触发    ┌──────────┐
+   │  SQLite    │◀─────────────────────────│ 请求线程  │
+   │  (真源)    │                          └──────────┘
+   └────────────┘                                │
+        ▲                    401/403/429/额度/5xx │ 成功
+        │ 状态落回（异步）                          ▼
+   ┌────────────────────────────────────────┐  归还队列
+   │ worker 通道（channel 投递）              │  (token 仍有效)
+   │  ├─ 续期 worker：401 → 刷新 token       │
+   │  │        成功 → 更新快照 + 直接回队列    │
+   │  │        失败 → dead（落库，永不回池）   │
+   │  └─ 退场 worker：403/429/额度/5xx       │
+   │           → 状态落回 SQLite，永不回队列    │
+   └────────────────────────────────────────┘
+```
 
-### 6.2 HTTP client 生命周期：**per-account，不做全局池**
+| 组件 | 职责 | 触发 |
+|---|---|---|
+| **内存账号队列** | 热池。**取号就是出队，不查 DB** | — |
+| **补货器** | 队列水位不足 ⇒ 从 SQLite 读可用账号进队列 | 定时 1s + 事件（丢号时立刻触发一次） |
+| **续期 worker** | token 快过期 / 401 ⇒ 续期 | 定时 + 事件 |
+| **退场 worker** | 403 / 429 / 额度用完 / 5xx ⇒ 状态落回 SQLite | 事件（请求线程投递，不等） |
 
-| 理由 | 说明 |
+### 6.2 队列元素 = 账号快照（不是 id）
+
+队列里放**账号快照**：
+
+```go
+type Snapshot struct {
+    ID           int64
+    Email        string
+    AccessToken  string
+    ExpiresAt    time.Time   // access_token 的过期时刻
+    FingerprintID int
+    DeviceID     string
+    SessionID    string
+    ProxyURL     string
+    ProxyIdentity string
+    UsedCount    int
+}
+```
+
+**为什么不是 id**：取号时**必须能立刻判断 token 有没有效** —— 快照过期就发出去，上游回 401，白跑一趟还把好号误判成坏的。
+
+⚠️ **快照会与 DB 脱节** ⇒ 三条纪律：
+
+1. **出队时二次校验** `ExpiresAt` 剩余 > 阈值（默认 5 分钟）；不够 ⇒ **不发出去**，直接丢给续期 worker，队列换下一个。
+2. **续期 worker 就地更新快照**（token + 过期时刻）。
+3. **控制台的人工操作直接作用于队列**：禁用某个号 ⇒ **立即从队列摘除**（否则禁用形同虚设 —— 队列里的快照还会被领出去）。⇒ 队列库要提供 `RemoveByID`。
+
+### 6.3 队列准入（三关全过才能进）
+
+| 关 | 条件 |
 |---|---|
-| cookie jar 是账号态 | 混用就是串号 |
-| uTLS 画像绑定模板 | 一个 client 一套 TLS 指纹，中途不能换 |
-| 代理绑定账号 | 混用会串出口 |
-| 数量天然有界 | 常驻号数 = 并发 × 2~3 ⇒ 同时最多就这么多 client |
+| 1 | `status == fresh` |
+| 2 | `access_token` 剩余有效期 > 阈值（默认 5 分钟） |
+| 3 | 未被人工禁用（`disabled` / `banned` / `dead` 一律不进） |
 
-补充：
+**这就是「热启动」**：启动时**不等续期**，先把 token 还没过期的号放进队列立刻能用；续期在后台慢慢做。
 
-- 一个 client 同一时刻只服务一个请求（账号独占），但**连接跨请求复用**（keep-alive）—— 否则每次重做 TLS 握手，又慢又像机器人。
-- ⇒ 在 `pool.Loader` 上加一对回调：**装载号时建 client，换出号时销 client**。
-  `imgapi.New()` 现在每次都新建 `bogdanfinn.NewStdClient()`，必须加一层 per-account client 缓存，否则等于每请求换指纹。
+### 6.4 补货器
 
-### 6.3 通用队列库 `internal/queue`（v1 新写）
+```
+水位不足（队列长度 < 并发 × 2~3）
+  → 从 SQLite 读一批「可用且 token 未过期」的账号
+  → 逐个装配：指纹模板 + device_id + 出口代理 + per-account HTTP client
+  → 推入队列
+```
 
-一个**通用、并发安全、与账号无关**的队列库。v1 先把库本身落地（带完整单测），**账号池暂不改** —— 等它跑稳了，再考虑拿它做「常驻号内存队列」（动态加载 n×2~3 时就不用每次查 SQLite）。
+- **触发**：定时器（默认 1s）+ **事件**（账号被丢进 worker 时立刻触发一次）
+- **队列空时的特例**：取号时若队列空 ⇒ **同步补一次货**（一次 SQLite 有界查询，毫秒级）⇒ 补上了就用，**仍空才 503**。
+  ⇒ 既守住「没号可用就 503」的契约，又不让「一个号失败」把池子打穿。
+
+### 6.5 worker 通道（异步投递）
+
+请求线程**只投递不等**（不等 SQLite 写锁），状态落库由 worker 异步完成。
+
+| 通道 | 收什么 | 处理 | 结果 |
+|---|---|---|---|
+| **续期 worker** | 401 的账号 | `refresh_token` 换新 token | 成功 ⇒ **更新快照 + 直接回队列**（它刚拿到新 token，是池里最好的号）；失败 ⇒ `dead`（落库，永不回池） |
+| **退场 worker** | 403 / 429 / 额度用完 / 5xx / 网络错 | 按状态机落状态 | `suspect` / `banned` / `cooldown` / `quota_exhausted`（落库，**不回队列**；到期后由补货器按准入条件重新捞） |
+
+⚠️ **策略拒绝（正文文案）不进任何 worker** —— 那是调用方的锅，不动账号，直接对外 400。
+
+⚠️ **控制台会看到瞬时不一致**：请求线程投递到 worker 到 worker 落库之间有毫秒级延迟。控制台读**数据库**，看到的可能比内存队列慢一拍。
+
+### 6.6 通用队列库 `internal/queue`
+
+**现在接进账号池了**（原计划「暂不接」已推翻 —— 内存热池模型必须要它）。
 
 ```go
 package queue
@@ -236,100 +315,86 @@ func (q *Queue[T]) Push(item T) bool                        // 有界且满 ⇒ 
 func (q *Queue[T]) Pop() (T, bool)                          // 非阻塞
 func (q *Queue[T]) PopWait(ctx) (T, error)                  // 阻塞：等元素 / ctx 取消 / 关闭
 func (q *Queue[T]) PopIf(ctx, pred func(T) bool) (T, error) // 谓词取
+func (q *Queue[T]) RemoveByID(id int64) bool                // 摘除指定元素（控制台禁用用）
 func (q *Queue[T]) Len() int
 func (q *Queue[T]) Close() error                             // 唤醒全部等待者
 ```
 
-**语义取舍（库的立身之本）**：
-
 | 语义 | 决定 | 为什么 |
 |---|---|---|
 | 公平性 | 严格 FIFO，先来先到 | 不给号的人插队会饿死 |
-| 谓词取不丢件 | 不满足的元素进 pending 暂存，取到目标后**按原序放回队头** | 跳过一个冷却中的号不能把队列顺序搅乱 |
+| 谓词取不丢件 | 不满足的元素进 pending 暂存，取到目标后**按原序放回队头** | 跳过一个 token 过期的号不能把队列顺序搅乱 |
 | 关闭语义 | `Close()` 后 `PopWait` 返回 `ErrClosed`；`Push` 返回 false | 服务停机时不能有一堆请求永久挂着 |
 | 实现 | `mutex + sync.Cond`，**不用 channel** | 有界 + 谓词 + 关闭三件事用 channel 很难写干净 |
 | 泛型 | `Queue[T any]`，不绑账号 | 账号池、代理池、任务队列都能用 |
 
-**v1 不接进账号池** —— 现有 `pool.Scheduler.Acquire/Release`（SQLite 取号 + 租约）是已测绿的，v1 不动它。队列库先作为独立组件交付。
+⚠️ **`PopWait` 在 v1 里没有调用方**（池空就 503，不等号）—— 但它是库该有的语义，先写好、先测好，将来要用（等号模式）不用重写。
 
-### 6.4 账号生命周期：退场与补号
+### 6.7 HTTP client 生命周期：**per-account，不做全局池**
 
-**先厘清「队列」是什么**：v1 里账号池**不是内存队列**，而是 **DB 里的状态集合**。
-
-| 动作 | 实质 |
+| 理由 | 说明 |
 |---|---|
-| 「进队列」 | 状态变成 `fresh` ⇒ 自动进入 `ListCandidates` 的候选集 |
-| 「出队列」 | 状态变成非 `fresh` ⇒ 自动退出候选集 |
-| 取号 | `ListCandidates`（**只返回 fresh**，按 `used_count` 升序 ⇒ 用得最少的先出去 = 轮换）→ `AcquireLease` |
+| cookie jar 是账号态 | 混用就是串号 |
+| uTLS 画像绑定模板 | 一个 client 一套 TLS 指纹，中途不能换 |
+| 代理绑定账号 | 混用会串出口 |
+| 数量天然有界 | 队列水位 = 并发 × 2~3 ⇒ 同时最多就这么多 client |
 
-「补号进队列」= 落库且状态为 `fresh`；「退场」= 状态改成非 `fresh`。**不需要任何额外的入队/出队动作** —— 这是把状态做成唯一真源的回报。
+- 一个 client 同一时刻只服务一个请求（账号独占，由队列保证），但**连接跨请求复用**（keep-alive）—— 否则每次重做 TLS 握手，又慢又像机器人。
+- **client 跟着快照走**：快照进队列时建 client；快照被丢进 worker 或从队列摘除时销 client。
+  `imgapi.New()` 现在每次都新建 `bogdanfinn.NewStdClient()`，**必须加一层 per-account client 缓存**，否则等于每请求换指纹。
 
-#### 6.4.1 退场的三种语义（要分清）
-
-| 类型 | 状态 | 参与取号 | 需要人工 | 资源处置 |
-|---|---|---|---|---|
-| **暂停（可自愈）** | `cooldown` / `quota_exhausted` / `suspect` | ❌ | ❌ | 资源全留，状态到期自动回 `fresh` |
-| **真退场（等人工）** | `dead`（续期失败）/ `banned`（403 超阈值） | ❌ | ✅ | 释放租约 · 销毁 client · **出口记为「已跑过号」** |
-| **人工退场** | `disabled` | ❌ | ✅（人工解禁） | 同上 |
-| **抹除** | 行删除 | — | ✅ | 物理删除 + 抹掉 token（仅凭据泄露时用） |
-
-⚠️ **`banned` / `dead` / `disabled` 没有到期时间**，只能人工处理 —— 这三个状态**不在** `pool.ExpiringStatuses` 里。
-
-#### 6.4.2 退场时必须释放的资源（最容易漏的一条）
-
-| 资源 | 处置 | 为什么 |
-|---|---|---|
-| 租约 | `ReleaseLease` | 否则号永远占着 |
-| per-account HTTP client | 销毁（关连接） | 否则连接和指纹画像泄漏在内存里 |
-| **出口 IP** | **记入「已跑过号」集合** | ⚠️ **这个出口不能再给别的号用** —— 一号一出口 |
-| 代理绑定字段 | **保留**在账号行 | 审计用：死在哪条出口上要看得到 |
-| 指纹模板绑定 | 保留 | 模板是共享资产，不是号私有的 |
-| 凭据 | 保留（审计） | 只在「抹除」时删 |
-
-#### 6.4.3 退场的触发源
-
-| 触发 | 谁执行 | 动作 |
-|---|---|---|
-| 上游 429 | 请求线程 | `ReleaseLease(next=cooldown, until=retry_after)` |
-| 上游 401 | 请求线程 | `ReleaseLease(next=need_refresh)` → worker 2 续期 |
-| 续期失败 | worker 2 | `SetStatus(dead)` + 释放资源 |
-| 上游 403 | 请求线程 | `IncrementForbidden` → 超阈值 `SetStatus(banned)` + 释放资源 |
-| 额度用完 | 请求线程 | `ReleaseLease(next=quota_exhausted, until=reset_at)` |
-| 状态到期 | worker 3 `ExpiryScanner` | `SetStatus(fresh)` + 清 `status_until` |
-| 租约超时 | Scheduler | `ReclaimExpiredLeases` → 回 `fresh` |
-| 人工禁用 | 控制台 | `SetStatus(disabled)` + 释放资源 |
-| 人工解禁 | 控制台 | `SetStatus(fresh)`（**见下面的坑**） |
-
-⚠️ **人工解禁 `banned` 号不能直接回 `fresh`** —— 它当初被封，很可能是**它的出口 IP 被牵连**了；直接回池，它绑着同一个出口，大概率再死一次。
-⇒ 解禁应当是「**先验证再放回**」：走一次 refresh 探针确认账号还活着，**并且**允许换一条新出口（重新分配代理绑定），再回 `fresh`。
-
-#### 6.4.4 补号进池
+### 6.8 账号入场与补号
 
 **触发源**：`gptimg2 import`（CLI 批量）· 控制台「加账号」（单个，异步任务）。
 **v1 不做自动补号** —— 自动注册要消耗邮箱池，且注册出来的号寿命只有 13 分钟~6 小时，不能当产能来源。
 
 ```
 清单一行 → 解析
-  → 分配出口（多源有序：ipv6 → resin → file）
-      动态源：身份由 email 派生 ⇒ 同号永远同出口
-      静态源：Pool.Next（探活 + 出口 IP 去重 + 跨进程已用检查）
+  → 分配出口（多源有序：ipv6 → resin → file；动态源身份由 email 派生 ⇒ 同号永远同出口）
   → 分配指纹模板（轮询）+ 生成唯一 device_id（+ session_id）
   → 登录 auth.openai.com：密码 → TOTP MFA → access_token + refresh_token
-  → 组装 ImportRecord → pool.Importer.Import（单事务）
-  → 落库为 fresh ⇒ 立刻可被取号
+  → 组装 ImportRecord → pool.Importer.Import（单事务）→ 落库为 fresh
+  → 补货器下一轮把它捞进队列
 ```
 
-**幂等语义**：同 email 重复导入 ⇒ `ErrEmailExists` ⇒ **默认跳过**（不当失败）。
-静默覆盖会掩盖操作失误，所以「给死号换 token 复活」要走**显式的 `--reimport`**（覆盖 token + 重置为 `fresh`）。
+- **幂等**：同 email 重复导入 ⇒ `ErrEmailExists` ⇒ **默认跳过**（不当失败）。「给死号换 token 复活」走**显式 `--reimport`**。
+- **并发**：每个号的登录走各自出口，并发太高会同时撞风控 ⇒ **默认 2，可配到 4**。
+- **失败隔离**：一行失败不影响整批；失败原因分类记录（登录失败 / MFA 失败 / 代理不可用 / 出口重复 / 邮箱已存在）。
 
-**并发**：补号要串行还是并行？每个号的登录都走它自己的出口 ⇒ 并发太高会同时撞上游风控。建议**并发 2~4 可配**，默认 2。
+### 6.9 退场的三种语义
 
-**失败处理**：一行失败不影响整批；失败原因分类记录（登录失败 / MFA 失败 / 代理不可用 / 出口重复 / 邮箱已存在）。
+| 类型 | 状态 | 回到队列？ | 需人工 | 资源处置 |
+|---|---|---|---|---|
+| **暂停（可自愈）** | `cooldown` / `quota_exhausted` / `suspect` | ❌（到期后由补货器重新捞） | ❌ | 资源全留 |
+| **真退场（等人工）** | `dead`（续期失败）/ `banned`（403 超阈值） | ❌ 永不 | ✅ | 释放 client · **出口记为「已跑过号」** |
+| **人工退场** | `disabled` | ❌ | ✅（人工解禁） | 释放 client · 立即从队列摘除 |
+| **抹除** | 行删除 | — | ✅ | 物理删除 + 抹掉 token（仅凭据泄露时用） |
 
-#### 6.4.5 需要新增的存储能力
+⚠️ **`banned` / `dead` / `disabled` 没有到期时间**，只能人工处理。
 
-`pool.Store` 接口现在**没有删除方法**。v1 要做「抹除」（物理删行 + 抹 token），需要给接口加一个 `DeleteAccount(ctx, id)`（SQLite 实现 + 分布式阶段的 Postgres 实现照抄）。
-**默认退场一律用状态，不做物理删除** —— 记录留着才能复盘「什么时候死的、死在哪个出口上」。
+**退场时必须释放的资源**：
+
+| 资源 | 处置 | 为什么 |
+|---|---|---|
+| per-account HTTP client | 销毁（关连接） | 否则连接与指纹画像泄漏在内存里 |
+| **出口 IP** | **记入「已跑过号」集合** | ⚠️ **这个出口不能再给别的号用** —— 一号一出口 |
+| 代理绑定字段 / 指纹模板绑定 | **保留**在账号行 | 审计用：死在哪条出口上要看得到 |
+| 凭据 | 保留（审计） | 只在「抹除」时删 |
+
+**人工解禁 `banned` 号不能直接回队列** —— 它当初被封很可能是**它的出口 IP 被牵连**了；直接回池，它绑着同一个出口，大概率再死一次。
+⇒ 解禁 = **先 refresh 探针验证 + 允许换一条新出口**，再让补货器捞。
+
+### 6.10 与 gptrgtry 现有实现的差异
+
+| 组件 | gptrgtry 现状 | v1 |
+|---|---|---|
+| 取号 | `pool.Scheduler.Acquire` → **每次查 DB** + DB 租约 | **内存队列出队**，不查 DB |
+| 缓存 | `pool.Loader` 明确**不缓存**（怕状态陈旧） | **内存热池**，快照 + 出队校验 |
+| `pool.Scheduler` / `pool.Loader` | 已测绿 | **v1 不再用**（保留给分布式阶段 —— 多节点仍需要 DB 租约仲裁） |
+| 状态落库 | 请求线程同步 `ReleaseLease` | **异步投递到 worker** |
+| token 过期时刻 | **DB 里没有这一列** | **需要新增** `accounts.access_token_expires_at` |
+| 候选查询 | `ListCandidates(limit)`（只按 status 过滤） | **需要新增**能按「fresh + token 未过期」过滤的查询（`ListLoadable`） |
+
 
 ---
 
@@ -353,7 +418,7 @@ func (q *Queue[T]) Close() error                             // 唤醒全部等�
 | 鉴权 | Bearer 访问令牌；令牌不对 → **401** |
 | 限流 | 令牌桶，按 token id 计桶；超限 → **429** + `Retry-After` |
 | 白名单 | 来源 IP；不在 → **403** |
-| 池空 | **直接 503** + `Retry-After`，不排队 |
+| 池空 | **503** + `Retry-After`：队列空 ⇒ **同步补一次货** ⇒ 补不上才 503（不排队等待） |
 | 参数错 | **400** |
 
 ### 7.3 对外错误码表
@@ -380,19 +445,22 @@ func (q *Queue[T]) Close() error                             // 唤醒全部等�
 
 ```
 serve:
-  打开 SQLite → 装配 Scheduler / gateway.Server / token.Service / usage.Store
-    ├─ worker 1  额度巡检    pool.QuotaChecker     每 N 分钟刷 image_gen 额度（不消耗次数）
-    ├─ worker 2  续期        authrefresh.RefreshWorker  need_refresh → 续期成功回池 / 失败标 dead
-    └─ worker 3  到期回池    pool.ExpiryScanner    额度到期、冷却到期 → 自动回 fresh
+  打开 SQLite → 装配 内存队列 / 补货器 / gateway.Server / token.Service / usage.Store
+    ├─ 补货器      每 1s + 事件   队列水位不足 ⇒ 从 SQLite 读可用账号进队列
+    ├─ 续期 worker  每 N 分钟 + 事件  token 快过期 / 401 ⇒ 续期；成功 ⇒ 更新快照 + 直接回队列
+    ├─ 退场 worker  事件            403/429/额度/5xx ⇒ 状态落回 SQLite
+    ├─ 额度巡检    pool.QuotaChecker  每 N 分钟刷 image_gen 额度（不消耗次数）
+    └─ 到期扫描    pool.ExpiryScanner 额度到期、冷却到期 → 状态改回 fresh（补货器再捞进队列）
 ```
 
-> worker 3 **不打上游**（纯本地状态扫描），它是状态机的一部分 —— `quota_exhausted` 的号总得有人把它放回池子。
-> 用户未单独勾选它，但缺了它额度到期后号就永远出不来，故随 v1 一起做。
+**续航链路（401）**：请求遇 401 → 号投给续期 worker → 续期成功 ⇒ **更新快照 + 直接回队列**（不等补货周期）；失败 ⇒ `dead`（落库，永不回池）。
 
-**续航链路**：请求遇 401 → 号转 `need_refresh` → worker 2 续期成功转 `fresh` → 回池可用。
-额度用尽 → 转 `quota_exhausted`（记 `reset_at`）→ worker 1 刷到新额度 / worker 3 到期回池。
+**续航链路（额度用尽）**：→ `quota_exhausted`（记 `reset_at`）→ 到期扫描改回 `fresh` → 补货器按准入条件捞进队列。
+⚠️ 注意额度巡检**只对 fresh 的号下架**，但会**给所有非 dead/banned/disabled 的号刷额度**（写 `image_remaining`/`image_reset_at`）。
 
 **额度不写死**：free 套餐实测 5~25 张/天（不是一个定值），一律按 `conversation/init` 读到的 `remaining` / `reset_after` 算。
+
+⚠️ **到期扫描与额度巡检都是「改 DB 状态」，不是「送号回队列」** —— 改完之后由**补货器**按准入条件捞进队列。v1 里「回池」只有两条路：补货器捞、续期 worker 直接放回。
 
 ---
 
@@ -501,4 +569,4 @@ pool:    { concurrency: 10, resident_ratio: 3 } # 常驻 = 并发 × ratio
 
 ## 14. 明确不做（v1）
 
-分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **把 `internal/queue` 接进账号池**（库先落地，接入另议）· **代理池文件写回**（只读）· **代理库存表 `proxy_entries`**（不建，绑定关系从账号表反查）
+分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **代理池文件写回**（只读）· **代理库存表 `proxy_entries`**（不建，绑定关系从账号表反查）· **等号模式**（池空就 503，不排队等号；`queue.PopWait` 先写好先测好，暂不接）· **多节点共享账号池**（`pool.Scheduler` 的 DB 租约留到分布式阶段再用）
