@@ -18,10 +18,12 @@
 
 ## 1. 两个仓库，都要 clone
 
-| 仓库 | 是什么 | 地址 | 分支 |
-|---|---|---|---|
-| **gptimg2** | **本项目**（现在只有文档；将来放代码） | `git@github.com:lingoox/gptimg2.git` | `master` |
-| **gptrgtry** | ⭐ **移植来源** —— 我们要搬的代码在这个仓库里 | `git@github.com:lingoox/gptrgtry.git` | `worktree-feature+p2-imgapi-fingerprint-templates` |
+| 仓库 | 是什么 | 地址 | 分支 | 状态（2026-12-04 已核对） |
+|---|---|---|---|---|
+| **gptimg2** | **本项目**（现在只有文档；将来放代码） | `git@github.com:lingoox/gptimg2.git` | `master` | 本次新建 |
+| **gptrgtry** | ⭐ **移植来源** —— 我们要搬的代码在这个仓库里 | `git@github.com:lingoox/gptrgtry.git` | `worktree-feature+p2-imgapi-fingerprint-templates` | ✅ **早已在 GitHub 上（私有）**，本地与远端**三个分支 commit hash 完全一致** ⇒ 换机后 clone 即得全部源码与历史 |
+
+⚠️ **gptrgtry 是私有仓库** ⇒ 换机后要用**同一个 GitHub 账号（lingoox）**登录才能 clone。
 
 ⚠️⚠️ **gptrgtry 一定要 checkout 那个 worktree 分支，不是 `master`**：
 
@@ -35,6 +37,7 @@ git checkout worktree-feature+p2-imgapi-fingerprint-templates
 - 原始 worktree 路径（旧机器上）：`.claude/worktrees/feature+p2-imgapi-fingerprint-templates`
 - 分支最新 commit（2026-12-04）：`3523b25 docs(orchestration): X-12 实现报告(凭据面收尾…)`
 - `master` 最新 commit：`570f575`
+- 第三个分支 `worktree-feat-pure-protocol-registration`（`52ec2c0`）也在远端，**纯协议注册**那条线要用它
 
 ---
 
@@ -206,7 +209,7 @@ core-libs §9 列了**十一处**与 spec 的冲突及改法 —— **以 core-l
 ## 9. 换机后的操作步骤
 
 ```bash
-# ① 克隆两个仓库
+# ① 克隆两个仓库（gptrgtry 是私有的 ⇒ 先确保 GitHub 账号已登录：ssh -T git@github.com）
 git clone git@github.com:lingoox/gptimg2.git
 git clone git@github.com:lingoox/gptrgtry.git
 cd gptrgtry && git checkout worktree-feature+p2-imgapi-fingerprint-templates
@@ -267,7 +270,7 @@ cd ../gptimg2 && cat docs/HANDOVER.md
 | 2026-12-04 | 远程 `image_url` 从「不做」改成「**做**」（我们代理拉 + SSRF 七道闸）⇒ 记 DNS rebinding 残余风险 U8 |
 | 2026-12-04 | 记账时机从「上传后」提前到「**拿到 file_id 那一刻**」⇒ U10（半截文件） |
 | 2026-12-04 | 新增**缓存开关 + 会话 ID 找回** ⇒ 一张 `upstream_files` 覆盖账号/会话/缓存三个维度 ⇒ **删掉独立的会话表** |
-| 2026-12-04 | **换机存档**：写 `.gitignore` + 凭据扫描脚本 + 本交接文档 → 推 GitHub |
+| 2026-12-04 | **换机存档**：写 `.gitignore` + 凭据扫描脚本 + 本交接文档 → 推 GitHub（`gptimg2` 新建公开仓；`gptrgtry` 早已在 GitHub 上且已同步） |
 
 ---
 
