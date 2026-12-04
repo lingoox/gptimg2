@@ -21,9 +21,9 @@
 | 仓库 | 是什么 | 地址 | 分支 | 状态（2026-12-04 已核对） |
 |---|---|---|---|---|
 | **gptimg2** | **本项目**（现在只有文档；将来放代码） | `git@github.com:lingoox/gptimg2.git` | `master` | 本次新建 |
-| **gptrgtry** | ⭐ **移植来源** —— 我们要搬的代码在这个仓库里 | `git@github.com:lingoox/gptrgtry.git` | `worktree-feature+p2-imgapi-fingerprint-templates` | ✅ **早已在 GitHub 上（私有）**，本地与远端**三个分支 commit hash 完全一致** ⇒ 换机后 clone 即得全部源码与历史 |
+| **gptrgtry** | ⭐ **移植来源** —— 我们要搬的代码在这个仓库里 | `git@github.com:lingoox/gptrgtry.git` | `worktree-feature+p2-imgapi-fingerprint-templates` | ✅ **已在 GitHub 上（2026-12-04 转为 public）**，历史已重写脱敏 ⇒ 换机后 clone 即得全部源码与历史 |
 
-⚠️ **gptrgtry 是私有仓库** ⇒ 换机后要用**同一个 GitHub 账号（lingoox）**登录才能 clone。
+⚠️ **gptrgtry 已于 2026-12-04 转为 public**（脱敏 + 历史重写，见 §13）⇒ 换机后 clone **不需要**登录。
 
 ⚠️⚠️ **gptrgtry 一定要 checkout 那个 worktree 分支，不是 `master`**：
 
@@ -182,6 +182,15 @@ core-libs §9 列了**十一处**与 spec 的冲突及改法 —— **以 core-l
 ⚠️ **`.gitignore` 已覆盖**：账号清单 / 代理池文件 / `data/` / `*.db` / `.env` / `config/*.local.yaml` / 抓包证据（`*.har`/`captures/`）。
 ⚠️ **代理池文件可能含出口账号口令** ⇒ 一定不入库。
 
+6. ⚠️ **脱敏替换表也不入库**：`tools/secret_map.local.json`（已 gitignore）。
+   替换表里写的就是「要删掉的真值」——把它硬编码进工具等于把真值抄了一份进仓库。
+   查找顺序：`$GPTRGTRY_SECRET_MAP` → `tools/secret_map.local.json` → `tools/secret_map.example.json`（占位符）。
+   **换机后第一件事：把 `secret_map.example.json` 复制成 `secret_map.local.json` 填上真值。**
+
+7. ⚠️ **明文 grep 不足以证明干净** —— 编码过的真值照样泄露。
+   `sentinel` fixture 的 `requirements` 是 `base64(JSON)`，**真实 sid 就在第 14 个字段里**，
+   明文搜不到，base64 解一下就出来了 ⇒ 提交前跑 `python tools/scan_b64.py <仓库>`。
+
 ---
 
 ## 8. ⚠️ 未决问题（换机后第一件事就是拍这些）
@@ -286,3 +295,79 @@ cd ../gptimg2 && cat docs/HANDOVER.md
 8. **删上游文件要清单才有的三个字段** ⇒ **先同步清单、再批量删**（批量**可能部分失败**，要逐条判）。
 9. **记账提前到拿到 `file_id` 的那一刻** ⇒ 崩在上传中途也知道它，能删。
 10. **一张 `upstream_files` 覆盖账号 / 会话 / 缓存三个维度** —— 别再想加第二张表。
+
+---
+
+## 13. 附录：gptrgtry 转公开（2026-12-04）
+
+用户要求把 gptrgtry 从私有改成 public。方案 **A′：原仓库脱敏 + 只重写敏感路径的历史**。
+
+### 13.1 处理掉的真值（6 项）
+
+| 真值 | 是什么 | 换成 |
+|---|---|---|
+| `223.74.62.121` | 作者家庭宽带公网 IP（直连出口） | `203.0.113.121` |
+| `156.229.165.170` | 真实代理出口（美国 LA） | `203.0.113.170` |
+| `154.83.86.116` | 真实代理出口（香港） | `203.0.113.116` |
+| `ac19109d-9ea9-…-fe3d436da4e1` | 真实 OpenAI SDK 会话 id（`this.sid`） | 全零 UUID |
+| `72129641-c788-…-c168e519b50b` | 真实 device_id（sentinel fixture） | 占位 UUID |
+| `htkai1@outlook.com` | 作者真实邮箱 | GitHub noreply 占位 |
+
+`203.0.113.0/24` 是 RFC 5737 文档专用网段 ⇒ 永远不可路由，天然的占位符。
+
+### 13.2 ⭐ 最容易漏的一处：base64 里的真值
+
+`sentinel` 抓包 fixture（`internal/sentinel/testdata/sentinel_20260810913b.json`）的
+`requirements` 字段是 `base64(JSON 数组)`，**第 14 个字段就是真实 sid**。
+明文 grep 一个字都搜不到 —— 第一次脱敏就是漏了它，导致
+`TestParseTurnstileRequirementsProfile` 挂掉。
+
+修法（`tools/redact_fixture.py`）：
+
+1. 解开 `requirements` → JSON 数组 → `[14]` 换成占位 UUID → 重新 base64；
+2. ⚠️ **三段 dx（`collector_dx` / `snapshot_dx` / `turnstile_dx`）必须用新的 requirements 重新加密**
+   —— 上游编码是 `dx = latin1Base64(明文 XOR requirements)`（循环 XOR）。
+   只换 requirements 不重算 dx ⇒ 抓包字节码解不开 ⇒ 回归测试全挂。
+   做法：`oldPlain = decode(oldDx) XOR oldReq`；`newDx = encode(oldPlain XOR newReq)`；
+   脚本带「明文逐字节一致」自检。
+3. `device_id` 是明文真值，直接换。
+
+### 13.3 扫描工具（都在 `tools/`）
+
+| 脚本 | 干什么 |
+|---|---|
+| `credscan.py` / `scan_gptrgtry.py` / `scan_capture.py` | 明文凭据扫描 |
+| `audit_public.py` | 深度审计：真 JWT / cookie 值 / 私钥 / 公网 IP / UUID 实值（占位符自动排除） |
+| `scan_b64.py` | ⭐ **base64 感知扫描** —— 专抓「编码后藏真值」 |
+| `inspect_fixture.py` | 把 fixture 里每个 base64 字段解出来看 |
+| `redact_fixture.py` | fixture 脱敏（见 13.2） |
+| `redact.py` / `secretmap.py` / `make_sedfile.py` | 替换表加载 + 生成 filter-branch 的 sed 片段 |
+
+### 13.4 历史重写
+
+- `git filter-branch --index-filter` + `-- --all`（834 个提交，跑了约 1.5 小时）。
+  ⚠️ `--index-filter` 只对**命中路径**动手，没碰过的 commit 保持 hash 不变。
+- 历史里的 fixture 只有 1 个版本 ⇒ 只需重写 1 次。
+- 事后：`git update-ref -d refs/original/*` + `git reflog expire --expire=now --all` + `git gc --prune=now`。
+- ⚠️ **gptimg2 自己也中过招** —— 第一版 `tools/redact.py` 把真值硬编码在替换表里，
+  扫描自己命中自己 ⇒ 改成从 gitignore 的本地文件读，并重写了 gptimg2 的历史。
+
+### 13.5 验证口径
+
+```bash
+# 1) 历史里每个真值都搜不到
+for v in <6 个真值>; do git log --all --oneline -S"$v" | wc -l; done   # 全 0
+# 2) 工作树明文 + base64 都没有
+python tools/scan_b64.py <仓库>
+# 3) 代码还是好的
+go build ./... && go vet ./... && go test ./... -count=1
+```
+
+### 13.6 备份
+
+| 文件 | 内容 |
+|---|---|
+| `_transfer/gptrgtry-prepublic-2026-12-04.bundle` | ⭐ **脱敏前的完整历史**（含真值，**绝不能上传/公开**） |
+| `_transfer/gptrgtry-redacted-2026-12-04.bundle` | 脱敏后、重写前的历史 |
+| `_transfer/sentinel_fixture.backup.json` | 原 fixture |
+| `_transfer/filter_redact.sh` / `purge_gptimg2.sh` | 两个 filter-branch 的 index-filter 脚本 |
