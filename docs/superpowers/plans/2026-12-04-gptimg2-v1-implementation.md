@@ -1,3 +1,20 @@
+> # ⚠️⚠️ 这份实现计划已经作废 —— 别照着它写代码
+>
+> **作废原因**：它是在设计定稿**之前**抢跑的（2026-12-04 上午），
+> 之后设计又改了一轮又一轮（参考图链路 / 我们自己的下载 URL / `size`+`quality` 落地 /
+> 远程 `image_url` / 上游云存储两段式 / 缓存开关 + 会话 ID 找回），
+> **任务卡已经和最终设计对不上了**。
+>
+> ⭐ **但 §1「现状」里的「代码事实」仍然有效** —— 那些是对 gptrgtry worktree 的逐字阅读，
+> 是搬迁时的事实依据，**值得留着**。
+>
+> ⭐ **要写实现，请先看最终设计**：
+> - `docs/superpowers/specs/2026-12-03-gptimg2-v1-design.md`（整体规格）
+> - `docs/superpowers/specs/2026-12-04-gptimg2-core-libs-design.md`（**实现的唯一依据**）
+> - `docs/HANDOVER.md`（交接与现状）
+>
+> **新的实现计划待重写**（设计拍板后按最终设计重出）。
+
 ## 一、现状（**代码事实**，不是推测）
 
 > 全部来自 `D:\lingoox_workspace\gptrgtry\.claude\worktrees\feature+p2-imgapi-fingerprint-templates` 的**逐字阅读**。

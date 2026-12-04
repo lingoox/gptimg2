@@ -1,0 +1,19 @@
+# 统一按文本处理 —— 避免换机器后 CRLF/LF 混用导致整文件 diff
+* text=auto
+
+# Go / Python 源码按 LF（跨平台一致）
+*.go text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+
+# 二进制，绝不当文本处理
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.exe binary
+*.db binary

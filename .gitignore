@@ -1,0 +1,69 @@
+# ═══════════════════════════════════════════════════════════════
+# gptimg2 —— .gitignore
+#
+# ⚠️ **凭据纪律（最高优先级，违反即泄露）**
+#   真实凭据**只从命令行、环境变量、邮箱清单来**。
+#   代码 / 测试 / 文档 / 提交里**不出现**真实邮箱、密码、token、cookie。
+#   真实清单（outlook.txt、代理池文件、本地配置）**一律不入库**。
+#   提交前跑：`python tools/credscan.py`（应 0 命中）。
+# ═══════════════════════════════════════════════════════════════
+
+# ── 真实凭据 / 账号清单 ────────────────────────────────────────
+outlook.txt
+outlook*.txt
+accounts.txt
+accounts*.txt
+*.accounts
+*.account
+email_list*
+mailbox*.txt
+# ── 代理池文件（含出口账号口令）────────────────────────────────
+proxy/
+proxies/
+proxies*.txt
+*.proxy
+proxy_pool*.txt
+proxy_list*.txt
+# ── 本地配置（含明文口令的覆盖文件）───────────────────────────
+config/*.local.yaml
+config/*.local.yml
+config/local.*
+*.local.yaml
+*.local.yml
+.env
+.env.*
+secrets/
+secret/
+*.secret
+*.token
+tokens.json
+# ── 运行时数据（数据库 / 临时上传 / 日志）──────────────────────
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+logs/
+*.log
+# ── 上游抓包证据（可能带 Cookie / Token）──────────────────────
+artifacts/
+captures/
+*.har
+*.pcap
+screenshot*.png
+# ── Go ───────────────────────────────────────────────────────
+/bin/
+/vendor/
+*.exe
+*.test
+*.out
+coverage.*
+# ── 编辑器 / 系统 ─────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
