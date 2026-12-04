@@ -3823,6 +3823,9 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
   }
   ```
 
+  ⚠️ **`Server` 结构体要同步加两个字段**：`usageQuerier *UsageQuerier` 与 `poolStats func() pool.PoolStats`，
+  并在 `NewServer` 里从 `ServerOptions` 拷过来 —— 零值 ⇒ 那两个路由 404，**既有行为一字不变**。
+
 - [ ] **Step 1: 写失败测试**
 
 `internal/gateway/server_test.go` 里加两条：
