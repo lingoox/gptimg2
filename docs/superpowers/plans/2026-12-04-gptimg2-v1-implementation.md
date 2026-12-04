@@ -173,7 +173,7 @@ tls-client v1.15.1 只有 `chrome_144` / `chrome_146`；模板库里有 146/147/
 
 **Files:**
 - Create: `go.mod`、`go.sum`
-- Create: `internal/<19 个包>`（从来源仓库整目录拷贝，**含 `_test.go`**）
+- Create: `internal/<22 个包>`（从来源仓库整目录拷贝，**含 `_test.go`**）
 - Modify: 拷贝进来的每个 `.go` 文件的 import 路径
 
 **Interfaces:**
@@ -2138,8 +2138,12 @@ type RefreshOutcome struct {
 	AccessExpiresAt time.Time
 	// RefreshEarliestRefreshAt 是新的 refresh token 最早能刷新的时刻。
 	RefreshEarliestRefreshAt time.Time
-	Dead   bool
-	Reason string
+	// RefreshExpiresAt 是新的 refresh token 的过期时刻(保守估算)。
+	//
+	// ⚠️ **零值表示「不知道」** —— 调用方按「未知」处理,不要当成已过期。
+	RefreshExpiresAt time.Time
+	Dead             bool
+	Reason           string
 }
 ```
 
@@ -2201,6 +2205,8 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
   ListLoadable(ctx context.Context, limit int, now time.Time) ([]Account, error)
   //
   // ListInUse 列出 DB 里处于 in_use 的账号(巡查清孤儿用)。
+  //
+  // ⚠️ **limit <= 0 ⇒ 不限条数** —— 启动复位要一次拿全。
   ListInUse(ctx context.Context, limit int) ([]Account, error)
   //
   // ListExpiringTokens 列出「token 快过期」的账号(巡查找待续期用)。
@@ -2376,12 +2382,21 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
   // ⚠️ **定义在 pool 包里** —— 网关与热池都要用它,
   // 放这里就不用让网关 import 热池(那会把依赖方向倒过来)。
   type PoolStats struct {
-      States    map[Status]int
-      Queued    int
-      InFlight  int
+      // States 是各状态的账号数。
+      States map[Status]int
+      // Queued 是内存队列里的账号数。
+      Queued int
+      // InFlight 是正在处理请求的账号数。
+      InFlight int
+      // WaterMark 是队列的目标水位。
       WaterMark int
+      // Available 是可领用的账号数(fresh)。
       Available int
-      Dropped   uint64
+      // PendingRefresh / PendingRetire 是两条 worker 通道里的待办数。
+      PendingRefresh int
+      PendingRetire  int
+      // Dropped 是「通道满了被丢弃的投递数」。
+      Dropped uint64
   }
   ```
 
@@ -2545,6 +2560,27 @@ type Options struct {
 	SuspectWindow time.Duration
 	// ChannelSize 是 worker 通道容量;<=0 ⇒ 1024。
 	ChannelSize int
+	// RefreshTimeout 是单次续期的最长时长;<=0 ⇒ 30s。
+	//
+	// ⚠️ **停机时的 drain 必须 >= 这个值** —— 在飞的那一轮续期被截断,
+	// 上游已经轮换了 refresh_token、新 token 落不了库 ⇒ 号被判死。
+	RefreshTimeout time.Duration
+	// RetireTimeout 是单次退场处理(落状态)的最长时长;<=0 ⇒ 10s。
+	RetireTimeout time.Duration
+	// QuotaTimeout 是单次查额度的最长时长;<=0 ⇒ 15s。
+	QuotaTimeout time.Duration
+	// InspectorInterval 是定期巡查的周期;<=0 ⇒ 5s。
+	InspectorInterval time.Duration
+	// InspectorBatch 是巡查一轮最多处理几条;<=0 ⇒ 5。
+	InspectorBatch int
+	// WatchdogInterval 是看门狗的检查周期;<=0 ⇒ 10s。
+	WatchdogInterval time.Duration
+	// WatchdogTimeout 是「超过这个时间没心跳就判定卡住」;<=0 ⇒ 60s。
+	WatchdogTimeout time.Duration
+	// WatchdogRestartLimit 是连续重启失败几次就退出进程;<=0 ⇒ 3。
+	WatchdogRestartLimit int
+	// WatchdogRestartGrace 是「等旧循环退出」的上限;<=0 ⇒ 10s。
+	WatchdogRestartGrace time.Duration
 	// Refresher 是续期器;nil ⇒ 不做续期(401 的号只能等人工)。
 	Refresher pool.TokenRefresher
 	// Prober 是额度查询器;nil ⇒ 429 一律按 cooldown 处理。
@@ -2584,6 +2620,13 @@ type Pool struct {
 
 	// backoff 是补货器的退避时长。
 	backoff atomic.Int64
+
+	// loopStops / loopDones 记着每个 worker 循环的「停止」与「结束」信号 ——
+	// 看门狗要靠它们做「就地重启」(先停旧的,再起新的)。
+	loopStops map[string]context.CancelFunc
+	loopDones map[string]chan struct{}
+	// beats 记着每个 worker 循环的心跳。
+	beats map[string]*beat
 }
 
 // New 造一个热池。
@@ -2614,6 +2657,33 @@ func New(store pool.Store, opts Options) *Pool {
 	}
 	if opts.ChannelSize <= 0 {
 		opts.ChannelSize = 1024
+	}
+	if opts.RefreshTimeout <= 0 {
+		opts.RefreshTimeout = 30 * time.Second
+	}
+	if opts.RetireTimeout <= 0 {
+		opts.RetireTimeout = 10 * time.Second
+	}
+	if opts.QuotaTimeout <= 0 {
+		opts.QuotaTimeout = 15 * time.Second
+	}
+	if opts.InspectorInterval <= 0 {
+		opts.InspectorInterval = 5 * time.Second
+	}
+	if opts.InspectorBatch <= 0 {
+		opts.InspectorBatch = 5
+	}
+	if opts.WatchdogInterval <= 0 {
+		opts.WatchdogInterval = 10 * time.Second
+	}
+	if opts.WatchdogTimeout <= 0 {
+		opts.WatchdogTimeout = 60 * time.Second
+	}
+	if opts.WatchdogRestartLimit <= 0 {
+		opts.WatchdogRestartLimit = 3
+	}
+	if opts.WatchdogRestartGrace <= 0 {
+		opts.WatchdogRestartGrace = 10 * time.Second
 	}
 	p := &Pool{
 		store:     store,
@@ -2768,14 +2838,26 @@ func (p *Pool) Stats() pool.PoolStats {
 	p.mu.Lock()
 	inflight := len(p.inFlight)
 	p.mu.Unlock()
-	return pool.PoolStats{
+	st := pool.PoolStats{
 		Queued:         p.queue.Len(),
 		InFlight:       inflight,
 		WaterMark:      p.waterMark(),
 		PendingRefresh: int(p.pendingRefresh.Load()),
 		PendingRetire:  int(p.pendingRetire.Load()),
 		Dropped:        p.dropped.Load(),
+		States:         map[pool.Status]int{},
 	}
+	// ⚠️ **状态计数要查一次 DB** —— 这是控制台与 /healthz 要的东西。
+	// ⇒ Stats() 会走一次库;调用方别在热路径上频繁调它。
+	if accs, err := p.store.ListAccounts(context.Background()); err == nil {
+		for _, acc := range accs {
+			st.States[acc.Status]++
+			if acc.Status == pool.StatusFresh {
+				st.Available++
+			}
+		}
+	}
+	return st
 }
 
 // Remove 立即从队列里摘掉一个账号(控制台用)。
@@ -2784,7 +2866,6 @@ func (p *Pool) Remove(id int64) bool {
 }
 ```
 
-⚠️ `pool.PoolStats` 里要有 `PendingRefresh` / `PendingRetire` 字段（上面测试用了）—— 记得在 Task 3.4 的 Step 3 里同步加上。
 
 `internal/hotpool/refill.go`（补货器）：
 
@@ -3533,7 +3614,6 @@ func (p *Pool) recoverExpired(ctx context.Context, batch int) error {
 }
 ```
 
-⚠️ `Options` 要补 `InspectorInterval` / `InspectorBatch` 两个字段（并在 `New` 里给默认值 `5s` / `5`）。
 
 - [ ] **Step 3: 写 `internal/hotpool/watchdog.go`**
 
@@ -3646,7 +3726,6 @@ func (p *Pool) restartLoop(ctx context.Context, name string) error {
 }
 ```
 
-⚠️ `Options` 还要补 `WatchdogInterval`（默认 `10s`）/ `WatchdogTimeout`（默认 `60s`）/ `WatchdogRestartLimit`（默认 `3`）/ `WatchdogRestartGrace`（默认 `10s`）。
 ⚠️ `Pool` 要加两个字段 `loopStops map[string]context.CancelFunc` 与 `loopDones map[string]chan struct{}`，并在 `RunWorkers` / `startLoop` 里维护。
 
 `startLoop` 的形态：
@@ -3706,7 +3785,31 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: `internal/hotpool`、`internal/config`、`internal/pool`
-- Produces:
+- Produces（**新增的命令行开关**，全部有默认值，命令行覆盖配置文件）：
+
+| 开关 | 默认 | 对应 `hotpool.Options` 字段 |
+|---|---|---|
+| `-resident-ratio` | `3` | `ResidentRatio` |
+| `-refill-interval` | `1s` | `RefillInterval` |
+| `-refill-backoff-max` | `30s` | `RefillBackoffMax` |
+| `-token-refresh-before` | `24h` | `TokenRefreshBefore` |
+| `-token-ttl-margin` | `5m` | `TokenTTLMargin` |
+| `-worker-channel-size` | `1024` | `ChannelSize` |
+| `-refresh-timeout` | `30s` | `RefreshTimeout` |
+| `-retire-timeout` | `10s` | `RetireTimeout` |
+| `-quota-check-timeout` | `15s` | `QuotaTimeout` |
+| `-inspector-interval` | `5s` | `InspectorInterval` |
+| `-inspector-batch` | `5` | `InspectorBatch` |
+| `-watchdog-interval` | `10s` | `WatchdogInterval` |
+| `-watchdog-timeout` | `60s` | `WatchdogTimeout` |
+| `-watchdog-restart-limit` | `3` | `WatchdogRestartLimit` |
+
+⚠️ **`-worker-drain` 的默认值从 `30s` 改成 `60s`** ——
+// 单次续期超时 30s ⇒ 在飞的那一轮最长 30s ⇒ drain 必须大于它。
+// （gptrgtry 的默认值 30s 小于它自己的续期超时，是它自己注释里承认的风险。）
+
+⚠️ **「时长」类开关用 `time.Duration` 解析** —— 沿用 gptrgtry 的 `fs.DurationVar`，
+不要新造一套解析。
   ```go
   // internal/gateway/server.go 的 ServerOptions 新增两个字段
   type ServerOptions struct {
@@ -3744,7 +3847,7 @@ func TestUsage返回该令牌的用量(t *testing.T) {
 	switch r.URL.Path {
 	case gateway.ImagesPath:
 		if r.Method != http.MethodPost {
-			writeError(w, http.StatusMethodNotAllowed, "该端点只支持 POST", "")
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "该端点只支持 POST")
 			return
 		}
 		s.handleImages(w, r)
@@ -3753,7 +3856,7 @@ func TestUsage返回该令牌的用量(t *testing.T) {
 	case "/healthz":
 		s.handleHealth(w, r)
 	default:
-		writeError(w, http.StatusNotFound, "找不到该路径", "")
+		writeError(w, http.StatusNotFound, "not_found", "找不到该路径")
 	}
 ```
 
@@ -3767,13 +3870,13 @@ func TestUsage返回该令牌的用量(t *testing.T) {
 // ⚠️ **按令牌归集** —— 与网关记用量的口径完全一致(usageSubject)。
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if s.usageQuerier == nil {
-		writeError(w, http.StatusNotFound, "找不到该路径", "")
+		writeError(w, http.StatusNotFound, "not_found", "找不到该路径")
 		return
 	}
 	subject := usageSubject(r.Context(), r)
 	sum, err := s.usageQuerier.SummaryBySubject(r.Context(), subject)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "网关内部错误", "")
+		writeError(w, http.StatusInternalServerError, "internal_error", "网关内部错误")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -3792,7 +3895,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 // handleHealth 是 GET /healthz。
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.poolStats == nil {
-		writeError(w, http.StatusNotFound, "找不到该路径", "")
+		writeError(w, http.StatusNotFound, "not_found", "找不到该路径")
 		return
 	}
 	st := s.poolStats()
@@ -3849,6 +3952,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 ⚠️ **但 `pool.ForbiddenPolicy` 的两个值（阈值 / 嫌疑窗口）要搬到 `hotpool.Options`** —— 状态机还是同一套。
 
 `gateway.NewServer(hp, clientFactory, gateway.ServerOptions{... PoolStats: func() pool.PoolStats { return hp.Stats() } ...})`。
+
+**先做启动复位**（在补货器启动**之前**）：
+
+```go
+// resetInUse 把遗留的 in_use 放回 fresh。
+//
+// ⚠️ **必须在补货器启动之前** ——
+// 否则复位出来的号会和补货器捞到的号重复入队 ⇒ 同一个号同时被发出去两次。
+//
+// ⚠️ **为什么安全** —— 本节点的上一个进程已经死了,没有任何请求在跑;
+// 多节点时每个节点一个独立池子、号不共享 ⇒ 复位自己的 in_use 不会踩到别的节点。
+func resetInUse(ctx context.Context, st pool.Store) (int, error) {
+	accs, err := st.ListInUse(ctx, 0) // limit=0 ⇒ 不限条数
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, acc := range accs {
+		if err := st.SetStatus(ctx, acc.ID, pool.StatusFresh, time.Time{}, "startup_reset"); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+```
 
 `runServe` 里起四个循环，并在停机时按顺序收尾：
 
@@ -3934,8 +4063,20 @@ type ClientCache struct {
 
 ⚠️ **`internal/hotpool` import `internal/gateway`** ⇒ 依赖方向是 hotpool → gateway，而 gateway **不** import hotpool ⇒ **没有环** ✓（`pool.PoolStats` 放 pool 包就是为了避免 gateway → hotpool）。
 
-⚠️ 若 `internal/gateway` 的 `ImageClient` 接口不好用，就在 hotpool 里定义一个**结构相同**的接口（Go 的接口是结构化的，跨包只要方法集一致就满足）—— **不要 import gateway**（那会让 hotpool 依赖网关，方向反了）。
-⇒ 推荐：**hotpool 自己定义 `type ImageClient interface { Generate(ctx context.Context, opts imgapi.GenerateOptions) (*imgapi.Result, error) }`**，由 `gateway.ClientFactory` 的函数值适配。
+⚠️ **hotpool 不要 import `internal/gateway`** —— 那会让热池依赖网关，依赖方向反了。
+⇒ 在 hotpool 里**自己定义**接口（Go 的接口是结构化的，方法集一致就满足）：
+
+```go
+// ImageClient 是「能生图」的最小能力。
+//
+// ⚠️ **与 gateway.ImageClient 方法集相同** ——
+// Go 的接口是结构化的 ⇒ gateway.ClientFactory 的函数值可以直接适配过来。
+type ImageClient interface {
+	Generate(ctx context.Context, opts imgapi.GenerateOptions) (*imgapi.Result, error)
+}
+```
+
+⇒ 装配处（`cmd/gptimg2`）把 `hotpool.ImageClient` 的值转成 `gateway.ImageClient`（一个只做类型适配的闭包，不要复制第二份映射）。
 
 - [ ] **Step 3: 在 `buildServer` 里接线**
 
@@ -4013,23 +4154,38 @@ import (
 	poolsqlite "gptimg2/internal/pool/sqlite"
 )
 
-func newHandler(t *testing.T, adminToken string) http.Handler {
+// newStoreWithAccount 开一个内存库并塞一个可用账号。
+func newStoreWithAccount(t *testing.T) (pool.Store, int64) {
 	t.Helper()
 	st, err := poolsqlite.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if _, err := st.InsertAccount(t.Context(), pool.Account{
+	id, err := st.InsertAccount(t.Context(), pool.Account{
 		Email: "a@example.com", Status: pool.StatusFresh, FingerprintID: 1, DeviceID: "dev-a",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	return st, id
+}
+
+// newHandlerWithStore 用给定的库造一个控制台 handler。
+func newHandlerWithStore(t *testing.T, st pool.Store, adminToken string) http.Handler {
+	t.Helper()
 	h, err := Handler(Options{Pool: st, AdminToken: adminToken})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// newHandler 开一个带一个账号的控制台 handler。
+func newHandler(t *testing.T, adminToken string) http.Handler {
+	t.Helper()
+	st, _ := newStoreWithAccount(t)
+	return newHandlerWithStore(t, st, adminToken)
 }
 
 func Test账号列表需要管理令牌(t *testing.T) {
@@ -4084,6 +4240,8 @@ package web
 import (
 	"embed"
 	"errors"
+	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"time"
@@ -4143,9 +4301,33 @@ func staticHandler() http.Handler {
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 )
+
+// bearer 从 Authorization 头里取 Bearer 凭据。
+//
+// ⚠️ **大小写不敏感** —— RFC 7235 的 scheme 是大小写不敏感的。
+func bearer(header string) (string, bool) {
+	const prefix = "bearer "
+	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return "", false
+	}
+	secret := strings.TrimSpace(header[len(prefix):])
+	if secret == "" {
+		return "", false
+	}
+	return secret, true
+}
+
+// writeJSON 写一个 JSON 响应。
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	// ⚠️ **编码失败只记一半** —— 头已经发出去了,只能到此为止。
+	_ = json.NewEncoder(w).Encode(body)
+}
 
 // api 是控制台的 JSON 接口。
 type api struct {
@@ -4256,9 +4438,6 @@ func (a *api) poolStatus(w http.ResponseWriter, r *http.Request) {
 		total++
 		if acc.Status == pool.StatusFresh {
 			available++
-			if acc.ImageRemaining != nil {
-				total += 0
-			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -4268,8 +4447,6 @@ func (a *api) poolStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 ```
-
-⚠️ 上面的 `total += 0` 是占位，**实现时删掉**，额度总和单独在 `capacity` 里算。
 
 ```go
 // capacity 返回总生图容量。
@@ -4367,12 +4544,22 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: `internal/pool.Store`、`internal/hotpool.Pool`
-- Produces: 三个接口
+- Produces:
   ```
   POST /api/accounts/{id}/disable
   POST /api/accounts/{id}/enable
   POST /api/accounts/{id}/erase
   ```
+  ⚠️ **顺带加一个存储层方法**（抹除要删行）：
+  ```go
+  // pool.Store 新增
+  //
+  // DeleteAccount 删掉一行账号。
+  //
+  // ⚠️ **token 要先抹再删行** —— 删行失败时至少凭据已经废了。
+  DeleteAccount(ctx context.Context, id int64) error
+  ```
+  ⇒ 加在 `internal/pool/store.go` + sqlite + postgres + `pooltest` 契约套件各一份。
 
 - [ ] **Step 1: 写失败测试**
 
