@@ -235,8 +235,11 @@ email----password----totp_secret
 |---|---|---|
 | **内存账号队列** | 热池。**取号就是出队，不查 DB** | — |
 | **补货器** | 队列水位不足 ⇒ 从 SQLite 读可用账号进队列 | 定时 1s + 事件（丢号时立刻触发一次） |
-| **续期 worker** | token 快过期 / 401 ⇒ 续期 | 定时 + 事件 |
+| **续期 worker** | token 快过期（<24h）/ 401 ⇒ 续期 | 定时 + 事件 |
 | **退场 worker** | 403 / 429 / 额度用完 / 5xx ⇒ 状态落回 SQLite | 事件（请求线程投递，不等） |
+
+⚠️ **续期 worker 要同时更新四处**：DB 的 access/refresh token + 两个过期时刻 · 队列快照的 token + 过期时刻。
+⚠️ **refresh token 每次刷新都轮换** —— 旧值立刻失效，必须覆盖（见 §6.10）。
 
 ### 6.2 队列元素 = 账号快照（不是 id）
 
@@ -393,17 +396,112 @@ func (q *Queue[T]) Close() error                             // 唤醒全部等�
 **人工解禁 `banned` 号不能直接回队列** —— 它当初被封很可能是**它的出口 IP 被牵连**了；直接回池，它绑着同一个出口，大概率再死一次。
 ⇒ 解禁 = **先 refresh 探针验证 + 允许换一条新出口**，再让补货器捞。
 
-### 6.10 与 gptrgtry 现有实现的差异
+### 6.12 与 gptrgtry 现有实现的差异
 
 | 组件 | gptrgtry 现状 | v1 |
 |---|---|---|
 | 取号 | `pool.Scheduler.Acquire` → **每次查 DB** + DB 租约 | **内存队列出队**，不查 DB |
 | 缓存 | `pool.Loader` 明确**不缓存**（怕状态陈旧） | **内存热池**，快照 + 出队校验 |
-| `pool.Scheduler` / `pool.Loader` | 已测绿 | **v1 不再用**（保留给分布式阶段 —— 多节点仍需要 DB 租约仲裁） |
+| `pool.Scheduler` / `pool.Loader` | 已测绿 | **v1 完全不用**（见下） |
 | 状态落库 | 请求线程同步 `ReleaseLease` | **异步投递到 worker** |
-| token 过期时刻 | **DB 里没有这一列** | **需要新增** `accounts.access_token_expires_at` |
-| 候选查询 | `ListCandidates(limit)`（只按 status 过滤） | **需要新增**能按「fresh + token 未过期」过滤的查询（`ListLoadable`） |
+| token 过期时刻 | DB 里没有 | 新增 `access_token_expires_at` / `refresh_token_earliest_refresh_at` / `refresh_token_expires_at` |
+| 候选查询 | `ListCandidates(limit)`（只按 status 过滤） | 新增 `ListLoadable(limit)`：**fresh + token 未过期 + 按 `used_count` 升序** |
 
+#### 6.12.1 为什么 `pool.Scheduler` 彻底不用了
+
+**部署前提**：**不存在多节点共用同一个号** —— 多节点时**每个节点有独立的账号池**（账号不跨节点共享，幂等由运营保证）。
+
+⇒ **DB 租约要解决的问题（跨进程共享「谁占着谁」）根本不存在**。
+⇒ `pool.Scheduler` / `pool.Store` 的 `AcquireLease` / `RenewLease` / `ReleaseLease` / `ReclaimExpiredLeases` 在 v1 **全部不接线**。
+⇒ 代码**保留在仓库里不删**（已测绿的资产），但**不构造、不调用**。`pool.Store` 里租约那套原语留着不动，将来若真要跨节点共享账号池时直接用。
+
+⚠️ **但 `gateway.AccountPool` 接口照旧满足** —— Go 的接口是结构化的，hotpool 与 Scheduler 的方法签名逐字相同：
+
+```go
+type AccountPool interface {
+    Acquire(ctx context.Context, candidates []int64) (pool.Lease, error)
+    Release(ctx context.Context, lease pool.Lease, trigger pool.Trigger, params pool.Params) (pool.Transition, error)
+}
+```
+
+⇒ **v1 只是把装配时传进去的那个实现换掉**（`pool.NewScheduler(...)` → `hotpool.New(...)`），
+**网关层 / 限流 / 白名单 / 令牌 / usage / 多图拆分 —— 一行都不用改**。
+
+⚠️ `Acquire(ctx, candidates)` 的 `candidates` 参数在生产路径上**永远是 nil**（gateway 只有一处调用 `Acquire(ctx, nil)`）；hotpool 实现可忽略它。
+
+#### 6.12.2 hotpool 独有的两个坑（v1 必须处理）
+
+**坑 1 · 进程崩溃时，在途的号在 DB 里还是 `fresh`**
+
+hotpool 不落 `in_use` 状态（那是 DB 租约干的事）⇒ 崩溃瞬间正在生图的那几个号，DB 里仍是 `fresh` ⇒ 重启后补货器会重新捞它们。
+
+- **单机**：请求也一起死了 ⇒ 没有重复使用问题 ⇒ **反而是好事**（自动恢复，不用人工捞尸）
+- **多节点**：每个节点池子独立、号不共享 ⇒ **也不会冲突** ⇒ 坑不存在
+
+**坑 2 · 内存快照与 DB 脱节**
+
+DB 里被禁用的号，队列里可能还有快照 ⇒ 控制台禁用必须**立即 `RemoveByID` 摘除**（这是 `internal/queue` 要多一个方法的原因）。
+反向：DB 里被别的进程改的状态，队列不知道 ⇒ 出队时的 token 有效期校验是第一道防线，401 是第二道。
+
+
+### 6.10 token 有效期与续期策略
+
+**三个时间都要记**（新增两列）：
+
+| 列 | 来源 | 用途 |
+|---|---|---|
+| `access_token_expires_at` | **签发时刻 + `expires_in`**（实测 864000 = 10 天） | 准入检查 + 续期触发 |
+| `refresh_token_earliest_refresh_at` | refresh 响应的 `earliest_refresh_at`（= 服务端 now + 9 天） | 「最早能刷新的时刻」，用于判断该刷新了 |
+| `refresh_token_expires_at` | **保守估算** = 签发时刻 + 10 天（与 access token 同量级） | refresh token 失效 ⇒ 只能重新登录（会吊销其它会话 token）⇒ 提前预警 |
+
+⚠️ **access_token 虽是 JWT，但抓包记录的 claim 里没有 `exp`**（有过期时间的是 `id_token`，14 天）。
+⇒ 过期时刻**必须靠 `expires_in` 算**，不能指望解 JWT。
+**JWT 解析留着当兜底**：如果上游哪天在 claim 里加了 `exp`，优先用它；解不出就退回 `expires_in`。
+⚠️ **JWT 只解码不验签** —— 我们没有签名密钥，也不需要（token 本身来自可信的登录/刷新响应，只读 `exp` 一个字段）。
+
+**续期策略**：
+
+| 规则 | 值 | 理由 |
+|---|---|---|
+| 提前续期 | **access_token 剩余 < 24h 就刷** | 用户实测别人的库这么做；也顺带保住 refresh token 的活性 |
+| 准入余量 | token 剩余 > **5 分钟**才能进队列 / 才能发出 | 兜底（正常情况下 24h 前就刷了，队列里的 token 都很新） |
+| refresh 失败 | → `dead` | refresh token 失效救不回来（只能重新登录，而重登会吊销其它会话） |
+
+⚠️ **refresh token 每次使用都会轮换** —— 旧的**立刻失效**。
+⇒ 续期成功后**必须用响应里的新值覆盖旧值**（access 和 refresh 两个都要），否则下一次续期直接 400 `refresh_token_invalidated`。
+⇒ **续期 worker 成功后要同时更新 DB 的 token、队列快照的 token、以及两个过期时刻。**
+
+⚠️ **放置超过 ~9 天的号，refresh token 会失效** ⇒ 只能重新登录（会吊销该账号其它会话的 token）。
+⇒ 续期 worker 的 24h 提前量同时也是「不让账号闲置」的机制。
+
+### 6.11 在用状态可见（在队列里 / 在使用中）
+
+hotpool 维护两个内存集合：
+
+| 集合 | 含义 | 谁改 |
+|---|---|---|
+| `queued` | 在队列里，等着被领用 | 补货器入队 / 出队时移除 |
+| `inFlight` | 已出队，正在处理请求 | 出队时加入 / 归还时移除 |
+
+⚠️ **这是进程内状态，控制台必须读它，不能只读 DB**（DB 里没有 `in_use` 这个状态 —— hotpool 不落 `in_use`）。
+
+**控制台账号列表** = DB 数据 + 这两个内存标记：
+
+| 标记 | 含义 |
+|---|---|
+| `in_queue` | 在队列里（热池中） |
+| `in_use` | 正在处理请求 |
+
+**写操作的约束**：
+
+| 操作 | 队列里 | 使用中 | 不在队列 |
+|---|---|---|---|
+| 禁用 | 落 DB `disabled` + `RemoveByID` 摘除 | ❌ **拒绝**（409） | 落 DB `disabled` |
+| 解禁 | 落 DB `fresh`（补货器会捞） | ❌ 拒绝 | 落 DB `fresh` |
+| 抹除 | 落 DB `disabled` + 摘除 | ❌ **拒绝**（409） | 删行 + 抹 token |
+| 重新导入（换 token） | 落 DB + 更新快照 | ❌ **拒绝**（409） | 落 DB |
+
+⚠️ **使用中的号一律拒绝写操作** —— 正在生图的号被禁用/抹掉，会让这次请求拿着一个已被判定不可用的账号继续跑。
 
 ---
 
@@ -515,8 +613,8 @@ serve:
 
 | 页面 | 内容 |
 |---|---|
-| 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / 最近错误 |
-| 账号操作 | 禁用 / **解禁（先 refresh 探针验证 + 可换出口，再回池）** / 抹除（删行 + 抹 token）/ 重新导入换 token |
+| 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / token 剩余有效期 / 最近错误 |
+| 账号操作 | 禁用 / **解禁（先 refresh 探针验证 + 可换出口，再回池）** / 抹除（删行 + 抹 token）/ 重新导入换 token ⚠️ **使用中的号一律拒绝（409）** |
 | 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 |
 | 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
 | API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量 |
@@ -553,6 +651,7 @@ pool:
   resident_ratio: 3             # 队列水位 = 并发 × ratio
   refill_interval: "1s"         # 补货器定时周期
   refill_backoff_max: "30s"     # 补不到号时的退避上限
+  token_refresh_before: "24h"   # access_token 剩余不到这个时长就提前刷新
   token_ttl_margin: "5m"        # token 剩余有效期低于此值 ⇒ 不进队列 / 不发出
   import_concurrency: 2         # 批量导入的并发（每号一个出口）
 ```
@@ -586,4 +685,4 @@ pool:
 
 ## 14. 明确不做（v1）
 
-分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **代理池文件写回**（只读）· **代理库存表 `proxy_entries`**（不建，绑定关系从账号表反查）· **等号模式**（池空就 503，不排队等号；`queue.PopWait` 先写好先测好，暂不接）· **多节点共享账号池**（`pool.Scheduler` 的 DB 租约留到分布式阶段再用）
+分布式控制面 · 改图 / 图生图 · 可观测性指标 · 手机短信 · 账号健康探针 worker · IPv6 代理服务端 · 账号注册之外的任何上游逆向扩展 · **代理池文件写回**（只读）· **代理库存表 `proxy_entries`**（不建，绑定关系从账号表反查）· **等号模式**（池空就 503，不排队等号；`queue.PopWait` 先写好先测好，暂不接）· **跨节点共享账号池**（多节点时每个节点一个独立池子，号不共享 ⇒ `pool.Scheduler` 的 DB 租约整套不接线）
