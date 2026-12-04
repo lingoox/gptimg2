@@ -669,12 +669,19 @@ DB 里被禁用的号，队列里可能还有快照。
 
 ### 7.1 端点
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/v1/images/generations` | OpenAI 兼容生图（`model`/`prompt`/`n`/`size`） |
-| GET | `/v1/usage` | 按 token 查用量（次数 / 当天 / 7 天 / 30 天） |
-| GET | `/healthz` | 账号池状态：各状态计数、可用号数、总额度分布 |
-| — | `/` (控制台) | 内嵌静态页，见 §10 |
+| 方法 | 路径 | 说明 | 现状 |
+|---|---|---|---|
+| POST | `/v1/images/generations` | OpenAI 兼容生图（`model`/`prompt`/`n`/`size`） | ✅ 已有（`internal/gateway`） |
+| GET | `/v1/usage` | 按 token 查用量（次数 / 当天 / 7 天 / 30 天） | ⚠️ **要新增**（`UsageQuerier` 已存在，只是没挂路由） |
+| GET | `/healthz` | 账号池状态：各状态计数、可用号数、总额度分布 | ⚠️ **要新增** |
+| — | `/` (控制台) | 内嵌静态页，见 §10 | ⚠️ **要新增** |
+
+⚠️ **`internal/gateway` 现在只有一个路由** —— 其它路径一律 404（`internal/gateway/server.go:147-157`）。
+⇒ `/v1/usage` 与 `/healthz` 是**新增路由**，不是「已有但没实现」。
+
+⚠️ **`/healthz` 的池状态用回调传进去**（`ServerOptions.PoolStats func() pool.PoolStats`）——
+**不要让 `internal/gateway` import `internal/hotpool`**（那会把依赖方向倒过来）。
+⇒ `PoolStats` 这个结构体定义在 `internal/pool` 里，两边都用它。
 
 ### 7.2 行为
 
@@ -830,6 +837,7 @@ worker:
   watchdog_interval: "10s"      # 看门狗检查周期
   watchdog_timeout: "60s"       # 超过这个时间没心跳 ⇒ 判定 worker 卡住
   watchdog_restart_limit: 3     # 连续重启失败几次 ⇒ os.Exit(1) 交给 supervisor
+admin:   { token: "${ADMIN_TOKEN}" }   # 控制台管理令牌;只走环境变量
 ```
 
 敏感项（代理口令、网关 token、管理密钥）只走环境变量，**不落配置文件、不进日志、不进错误文本**。
