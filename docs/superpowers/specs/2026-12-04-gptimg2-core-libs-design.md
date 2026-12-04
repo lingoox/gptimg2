@@ -17,7 +17,7 @@
 | 层 | 内容 | 来源 | 动 |
 |---|---|---|---|
 | **L0 基础设施** | `auth` 登录 · `register` 注册 · `browserfp` 指纹模板 · `httpclient` HTTP client（含 uTLS）· `imgapi` 生图协议逆向 · `util` 工具 · `token` 访问令牌 · `usage` 用量 · `limiter` 令牌桶 | **搬 gptrgtry** | 只改 import 路径，逻辑一行不改 |
-| **L1 我们加的** | `queue` 通用队列 · `worker` worker 闭环框架 · `accountpool` 账号池 · `proxy` 代理池 | **新写** | 本文档 §2–§5 逐个函数定死 |
+| **L1 我们加的** | `identity` 身份档案 · `queue` 通用队列 · `worker` worker 闭环框架 · `accountpool` 账号池 · `proxy` 代理池 | **新写** | 本文档 §2–§5 逐个函数定死 |
 | **L2 编排** | `gateway` 网关层 · `app` 装配层 · `web` 控制台 | `gateway` 搬（改依赖指向 L1）；`app`/`web` 新写 | 见 §6 |
 
 ### 0.2 ⚠️ 一条硬决定：**gptrgtry 的 `internal/pool` 不搬**
@@ -45,13 +45,14 @@ gptrgtry 的 `internal/pool` 是「**每次取号查 DB + DB 租约**」的模�
 `pool.Trigger*`、`pool.Params`、`pool.Status*` ⇒ 触发器/状态/参数那部分**纯改名**；
 但 `lease.Account.X` 的**字段名要逐个核**（§6.2 给了核对清单）。
 
-### 0.3 我们加的四个库，一句话各是什么
+### 0.3 我们加的五个库，一句话各是什么
 
 | 库 | 一句话 | 依赖谁 |
 |---|---|---|
+| `internal/identity` | **一号一 IP 一 指纹一 profile** 的代码化：身份档案 + 三个客户端工厂 | `browserfp` `httpclient` `auth` `imgapi`（L0） |
 | `internal/queue` | 一个**不认业务**的 FIFO 队列库 | 无 |
 | `internal/worker` | 一个**不认业务**的「投递 → 消费 → 巡检 → 看门狗」闭环框架 | 无 |
-| `internal/accountpool` | 账号池：模型 + 状态机 + 存储 + 内存热池 + 三类 worker 的业务处理 | `queue` `worker` |
+| `internal/accountpool` | 账号池：模型 + 状态机 + 存储 + 内存热池 + 三类 worker 的业务处理 | `queue` `worker` `identity` |
 | `internal/proxy` | 代理池：来源 → 分配 → 取用，三层 | 无业务依赖（只用标准库 + `util` 的脱敏） |
 
 ---
@@ -88,8 +89,13 @@ gptrgtry 的 `internal/pool` 是「**每次取号查 DB + DB 租约**」的模�
       │   └────────────┘                                               │
       │                                                               │
       │   ┌────────────┐                                               │
-      │   │   proxy    │  （账号绑定出口时用它）                          │
-      │   └────────────┘                                               │
+      │   │  identity  │  （一号一 IP 一 指纹一 profile）                │
+      │   └─────┬──────┘                                               │
+      │         │ 造客户端                                               │
+      │   ┌─────┴──────┐        ┌────────────┐                        │
+      │   │   proxy    │        │            │                        │
+      │   └────────────┘        │  accountpool│ ◀── 边界在 accountpool │
+      │                          └────────────┘                        │
       └───────────────────────────────────────────────────────────────┘
               │                    │                    │
               ▼                    ▼                    ▼
@@ -100,11 +106,13 @@ gptrgtry 的 `internal/pool` 是「**每次取号查 DB + DB 租约**」的模�
       └───────────────────────────────────────────────────────────────┘
 ```
 
-**三条依赖铁律：**
+**四条依赖铁律：**
 
 1. **`queue` 不依赖任何东西**（连 `util` 都不依赖）⇒ 换掉它只需要重写这一个包。
 2. **`worker` 不依赖任何业务包** ⇒ 它是**机制**，账号池是**业务**。worker 不知道「账号」是什么。
-3. **`accountpool` 不依赖 `gateway`** ⇒ 依赖方向永远是 `L2 → L1 → L0`，没有反向边、没有环。
+3. **`identity` 不依赖 `accountpool`** ⇒ 身份档案只认「账号行里的哪几个字段」（`identity.Row`），
+   账号行怎么存是 `accountpool` 的事。**反依赖会成环。**
+4. **`accountpool` 不依赖 `gateway`** ⇒ 依赖方向永远是 `L2 → L1 → L0`，没有反向边、没有环。
 
 ⚠️ **`accountpool` 与 `gateway` 的接口边界**：`gateway` 需要「取号 / 归还」两个能力。我们**在 `accountpool` 里定义这个接口**（`accountpool.Pooler`），`gateway` 依赖它 —— 而不是反过来。这样 `gateway` 换成别的池子实现也不影响 `accountpool`。
 
@@ -123,7 +131,7 @@ gptrgtry 的 `internal/pool` 是「**每次取号查 DB + DB 租约**」的模�
 │  ⑤ 拆 n 个子请求                                             │
 │     每个子请求：                                             │
 │       ⑥ 取号   → accountpool.Pool.Acquire      (L1)  ──┐   │
-│       ⑦ 建客户端 → imgapi.New                 (L0)   │   │
+│       ⑦ 建客户端 → identity.ImageClient       (L1)   │   │
 │       ⑧ 生图   → imgapi.Client.Generate       (L0)   │   │
 │          └─ httpclient/bogdanfinn (带代理+uTLS)(L0)   │   │
 │       ⑨ 归还   → accountpool.Pool.Release      (L1)  ──┘   │
@@ -645,7 +653,7 @@ refreshDisp.Dispatch(accountpool.RefreshTask{ID: id, Force: true})   // 满了�
 ```
 
 ---
-## §4 账号池 `internal/accountpool`
+## §4 账号池 `internal/accountpool` · 身份档案 `internal/identity`
 
 > **定位**：账号的**模型 + 状态机 + 存储 + 内存热池 + 三类后台处理**。
 > **依赖**：`queue`（队列）· `worker`（框架）· L0 的 `imgapi` / `auth` / `browserfp` / `util`。
@@ -1407,8 +1415,6 @@ type StateOptions struct {
     ForbiddenThreshold int
     // SuspectWindow 嫌疑窗口。默认 30m。
     SuspectWindow time.Duration
-    // Burned 记「出口已跑过号」的集合（退场时调用）。可为 nil。
-    Burned BurnedRecorder
     // Now 时钟。默认 time.Now。
     Now func() time.Time
     // Logger 日志器。
@@ -1422,14 +1428,6 @@ type QuotaProber interface {
     // 出参：(remaining *int, resetAt time.Time, err error) ——
     //      ⚠️ **remaining == nil 表示查不到/未知**（不等于 0）。
     ProbeQuota(ctx context.Context, acc Account) (remaining *int, resetAt time.Time, err error)
-}
-
-// BurnedRecorder 记「这个出口已经跑过号了」。
-type BurnedRecorder interface {
-    // Burn 记一个出口。
-    // 入参：ctx；identity —— 出口标识。
-    // 出参：error。
-    Burn(ctx context.Context, identity string) error
 }
 
 // InspectorOptions 是巡检器的可调项。
@@ -1490,6 +1488,9 @@ func (h *RefreshHandler) Handle(ctx context.Context, t RefreshTask) error
 
 ```
 ① 重读 DB（**不信任任务里的快照** —— 状态可能已经变了）
+   ⚠️ **重读的这一份里才有最新的 refresh_token** —— 快照里不带它（D6），
+      而且 refresh_token 每次用都轮换、旧值立刻失效 ⇒ **必须用 DB 里的当前值**，
+      拿着「投递任务时那一瞬间的旧值」去续期会拿到 400 invalid_grant ⇒ **好号被判 dead**。
 ② 二次判定：
    - Force == false ⇒
        状态不是 need_refresh **且** token 剩余 > RefreshAhead ⇒ **跳过**（return nil）
@@ -1498,6 +1499,8 @@ func (h *RefreshHandler) Handle(ctx context.Context, t RefreshTask) error
    ⚠️ 必须在调上游之前 —— 上游调用途中崩了，这个号在库里是「待续期」，
       巡检会捡起来重试。顺序反了 ⇒ 崩了就没人知道这个号要续期。
 ④ 调上游 refresh（ctx 30s）
+   ⚠️ **客户端由账号的身份档案造**（identity.AuthClient）⇒ 同一个出口 IP、
+      同一个 UA / 语言 / 时区 / TLS 画像 ⇒ **续期不是「换设备」**。
 ⑤ 成功 ⇒ **先落库**（SaveTokens：新 access + 新 refresh + 三个过期时刻）
    ⚠️ 必须原子 —— refresh token 每次用都轮换、旧值立刻失效。
       崩在「续期成功」和「落库」之间 ⇒ 新 token 丢了、旧 refresh 已失效 ⇒ **账号救不回来**。
@@ -1509,6 +1512,8 @@ func (h *RefreshHandler) Handle(ctx context.Context, t RefreshTask) error
 ⑦ 失败 ⇒ 分两种：
    - **invalid_grant / refresh token 失效** ⇒ 落 dead（永不回池）+ 从池里摘除 + 释放 client
      ⚠️ **这类失败不是「处理失败」** —— 账号已经没救了 ⇒ return nil（别重试）
+     ⚠️ **但要区分「真失效」与「并发轮换竞态」** —— 真失效是 refresh_token_invalidated /
+        invalid_grant；网络错 / 5xx / 解析错**一律不算死**（宁可多等一轮，也别把好号打死）
    - **网络错 / 5xx** ⇒ 保持 need_refresh ⇒ **return err**（交给 worker 重试；
      重试耗尽后由巡检②重新投递 ⇒ 自愈）
 ```
@@ -1549,18 +1554,35 @@ func (h *StateHandler) Handle(ctx context.Context, t StateTask) error
 ```
 ① 重读 DB
 ② **守卫**：当前状态不是 in_use ⇒ return nil（已被别人改过 ⇒ 幂等跳过）
-③ Trigger == RateLimited ⇒ **查额度**（ctx 15s，不消耗生图次数）
-   - remaining == 0   ⇒ Params.QuotaRemaining = &0；Params.ResetAt = 额度重置时刻
-   - remaining >  0   ⇒ Params.QuotaRemaining = &n
-   - 查不到（err）    ⇒ Params.QuotaRemaining = nil（⇒ Step 里走 cooldown 分支）
-     ⚠️ 查不到额度时**保守当冷却处理**，不要乐观回 fresh。
+③ Trigger == RateLimited ⇒ **查额度**（ctx 15s，不消耗生图次数）—— **三条支路**：
+
+   ┌─ 探测返回 401（token 失效）
+   │   ⇒ **这不是额度问题，是 token 的问题**
+   │   ⇒ 落 need_refresh + 投递续期任务(Force=true, Requeue=true) ⇒ **不是 cooldown**
+   │
+   ├─ 探测失败（网络错 / 5xx / 超时）
+   │   ⇒ **重试 1~2 次**（间隔 ~1s）—— 目的是确认「不是网络抖动」
+   │   ⇒ 重试后成功 ⇒ 按额度结果走（下面那两条）
+   │   ⇒ 仍失败 ⇒ **落 cooldown**（until = now + RetryAfter，缺省 60s）+ 记 last_error
+   │
+   └─ 探测成功
+       - remaining == 0  ⇒ Params.QuotaRemaining = &0；Params.ResetAt = 额度重置时刻
+       - remaining >  0  ⇒ Params.QuotaRemaining = &n  ⇒ 回 fresh（号没问题，偶发限流）
+       - remaining == nil ⇒ 上游 200 但**没报数** ⇒ 这是**确定性**结果，重试没意义
+                            ⇒ **落 cooldown** + 记 last_error
+
+   ⚠️ **重试放在状态处理器内部**，不进 worker 的通用重试机制 ——
+      它有明确语义（确认网络抖动），而 worker 的重试是「任务失败再来一遍」。两者别混。
+   ⚠️ 重试窗口最长 ≈ 15s×2 + 1s ≈ 31s，**在孤儿判定的 60s 宽限期之内**
+      ⇒ 这段时间里这个号不会被误判成孤儿。
 ④ tr, err := acc.Step(t.Trigger, t.Params)
    ⚠️ **Step 是纯函数** ⇒ 请求线程算过一次、这里再算一次，结果必然一致。
 ⑤ ApplyTransition(ctx, id, expect=in_use, tr, t.UsedCount)
 ⑥ 附带处理：
-   - Forbidden ⇒ **释放 client + 记「出口已跑过号」**（§4.7）
+   - Forbidden ⇒ **释放 client**（连接与指纹画像不留在内存里）
    - QuotaExhausted ⇒ 同样释放 client
    - Successful ⇒ 什么都不用做（快照已经回队列了）
+   ⚠️ **不记「出口跑过号」** —— 出口可以共用（D12）。
 ```
 
 ⚠️ **第 ③ 步「每次 429 都查一次额度」**是用户明确定的规则（规格 §6.5.4）。
@@ -1612,23 +1634,17 @@ func (i *Inspector) Inspect(ctx context.Context) (int, error)
 | 资源 | 处置 | 为什么 |
 |---|---|---|
 | per-account HTTP client | **销毁**（关连接） | 否则连接与指纹画像泄漏在内存里 |
-| **出口 IP** | **记入「已跑过号」集合** | ⚠️ **这个出口不能再给别的号用** —— 一号一出口 |
 | 代理绑定 / 指纹绑定 | **保留**在账号行 | 审计：死在哪条出口上要看得到 |
 | 凭据 | 保留 | 只在「抹除」时删 |
 
-⚠️ **「已跑过号」的出口集合不单独存表** —— 它**从账号表推导**：
+⚠️ **不记「这个出口跑过号了」**（D12 已定）：
+**出口可以被共用** —— 我们的出口是**按 email 派生的专用身份**，不是公用代理池的 IP
+（公用池才是「同一出口连着注册一堆号 ⇒ 被批量回溯停用」那个风险的来源）。
+⇒ **没有「已跑过号」的集合、没有排除表、没有 burned_exits 表。**
+⇒ 代理分配器**不做排除**（§6.2）。
 
-```go
-// BurnedExits 列出所有「已经跑过号」的出口。
-// 入参：ctx。
-// 出参：([]string, error) —— 出口标识（proxy_identity 或 proxy_url）。
-//
-// ⚠️ **推导式，不建库存表** —— 账号行是唯一事实源（规格 §4.3 的同一原则）。
-func (s *sqliteStore) BurnedExits(ctx context.Context) ([]string, error)
-```
-
-⇒ 状态是 `dead` / `banned` / `disabled` 的账号，它的出口就算「跑过号」。
-⇒ 代理分配器拿这个集合做排除（§5.3）。
+⚠️ **保留的约束只有一条**：**同号永远同出口**（identity 由 email 派生 ⇒ 天然一对一），
+以及 **device_id 每号唯一** —— 这两条是「一号一身份」的全部内容。
 
 ### 4.8 入场（导入）
 
@@ -1757,6 +1773,151 @@ pool.RemoveAccount(ctx, id)
 ```
 
 ---
+
+## §4.11 身份档案库 `internal/identity`
+
+> **这是「一号一 IP 一 指纹一 profile」这条契约的代码化。**
+> 账号入场时分配一套身份，**注册 / 登录 / 刷 token / 生图 / 查额度**全部只用这一套，终身不变。
+> **依赖**：`browserfp`（模板库）· `httpclient` · `auth` · `imgapi` —— 全是 L0。
+> **不依赖 `accountpool`** —— 依赖方向不能反过来（§1.1 铁律三）。
+
+### 4.11.1 模型
+
+```go
+package identity
+
+// Identity 是一个账号的身份档案 —— 入场时分配，终身不变。
+type Identity struct {
+    // ProxyURL / ProxyIdentity 是出口绑定。
+    // ⚠️ **identity 由 email 派生 ⇒ 同号永远同出口**（不是「一个出口只服务一个号」）。
+    ProxyURL      string
+    ProxyIdentity string
+
+    // Template 是指纹模板 —— UA / 语言 / 时区 / 分辨率 / TLS 画像全在里面。
+    Template browserfp.Template
+
+    // DeviceID / SessionID 是设备标识（每号唯一，且两者**不同**）。
+    DeviceID  string
+    SessionID string
+}
+
+// Row 是 identity 从账号行里要的**那几个字段**。
+//
+// ⚠️ **刻意不 import accountpool** —— 身份档案只认字段，不认表。
+//    accountpool.Account 天然满足它（转换一行的事）。
+type Row struct {
+    FingerprintID int
+    DeviceID      string
+    SessionID     string
+    ProxyURL      string
+    ProxyIdentity string
+}
+
+// Of 从账号行推出身份档案。
+// 入参：row —— 账号行里的那几个字段。
+// 出参：(Identity, error) —— 模板 id 不存在时返回错误（错误文本里**不带邮箱**）。
+func Of(row Row) (Identity, error)
+```
+
+### 4.11.2 三个客户端工厂
+
+```go
+// Client 按身份档案造一个 HTTP client（uTLS 画像 + 代理 + cookie jar）。
+// 入参：i —— 身份档案。
+// 出参：(*httpclient.Client, error)。
+//
+// ⚠️ **一个 client 只服务一个账号** —— cookie jar 是账号态，混用就是串号。
+// ⚠️ **代理断言**：造完必须校验 `GetProxy() == 期望值` ——
+//    代理地址写错会**静默直连**，那样「一号一身份（同号永远同出口）」的前提就破了而表面看着正常。
+func (i Identity) Client() (*httpclient.Client, error)
+
+// AuthClient 按身份档案造一个 auth 域客户端（登录 / 注册 / 刷 token 共用）。
+// 入参：i。
+// 出参：(*auth.Client, error)。
+//
+// ⚠️ **UA / 语言 / 时区全部来自模板** —— 不许用 auth 自己的默认值
+//    （默认是另一套 UA + 另一套语言/时区 ⇒ 那是**另一台设备**）。
+func (i Identity) AuthClient() (*auth.Client, error)
+
+// ImageClient 按身份档案造一个生图客户端。
+// 入参：i。
+// 出参：(*imgapi.Client, error)。
+func (i Identity) ImageClient() (*imgapi.Client, error)
+```
+
+⚠️ **三个工厂在同一个地方、用同一套参数** ⇒ 「登录用的浏览器」和「生图用的浏览器」**必然是同一个**
+⇒ 身份不一致是**结构上不可能**，不是靠记得传对参数。
+
+### 4.11.3 模板库要加的字段
+
+```go
+// browserfp.Template 要加一个字段：
+type Template struct {
+    ID   int
+    Name string
+    UA   string
+    Timezone string
+    // ⚠️ **新增**：TLS 画像 —— 模板 → uTLS profile 的映射。
+    //    一个模板 = 一整套身份（UA + 语言 + 时区 + 分辨率 + TLS 画像）⇒
+    //    将来加新版本模板时**只加模板、不改代码**。
+    TLSProfile TLSProfile
+    Profile Profile
+}
+
+// TLSProfile 是模板对应的 TLS 画像。
+type TLSProfile string
+
+const (
+    // TLSProfileChrome146 是 v1 唯一使用的画像。
+    TLSProfileChrome146 TLSProfile = "chrome_146"
+)
+```
+
+⚠️ **v1 全部模板的 UA 版本统一到 146**（D10）——
+**UA 里写的 Chrome 版本必须等于 TLS 画像对应的版本**，否则上游做一致性检测时看得见。
+⚠️ **模板改名**：`win-chrome146-1920x1080-en-US` 这样。
+⚠️ **12 个模板全保留** —— 差异维度（平台 / 时区 / 语言 / 分辨率）一个不少。
+⚠️ **模板库 append-only**（规格 §3.1 铁律二）：改一条 = 新增一条新 id。
+
+### 4.11.4 身份档案的落地流程
+
+```
+清单一行
+  → 分配出口（多源有序：ipv6 → resin → file）⇒ Binding{URL, Identity}
+  → 分配指纹模板（轮询）+ 生成唯一 device_id（+ session_id，≠ device_id）
+  → **组装 identity.Identity**
+  → 用它登录（identity.AuthClient()）⇒ access_token + refresh_token + expires_in
+  → 落库（账号行存 fingerprint_id / device_id / session_id / proxy_url / proxy_identity
+        + token + 三个过期时刻）
+  → 之后**所有环节都从账号行推 identity.Identity**
+```
+
+⚠️ **注册（`register`）也必须用同一个 identity** ——
+注册产物（device_id + 指纹模板 id）落进注册清单，导入时复用
+⇒ 「注册那台设备」和「生图那台设备」是**同一台**（规格 §5.2）。
+⚠️ **续期也必须用同一个 identity** —— 续期是**换 token**，不是换设备。
+⚠️ **查额度也必须用同一个 identity** —— 否则同一个号在两个 IP 上活动。
+
+### 4.11.5 使用示例
+
+```go
+// 从账号行推身份档案
+idn, err := identity.Of(identity.Row{
+    FingerprintID: acc.FingerprintID,
+    DeviceID:      acc.DeviceID,
+    SessionID:     acc.SessionID,
+    ProxyURL:      acc.ProxyURL,
+    ProxyIdentity: acc.ProxyIdentity,
+})
+
+// 生图客户端（池子装载账号时建一次，跟着快照走）
+cli, err := idn.ImageClient()
+
+// 续期客户端（续期 worker 用）
+authCli, err := idn.AuthClient()
+```
+
+---
 ## §5 代理池 `internal/proxy`
 
 > **定位**：**来源 → 分配 → 取用** 三层。
@@ -1776,7 +1937,7 @@ pool.RemoveAccount(ctx, id)
 分配层（管理，回答「谁用哪条」）
   └─ Allocator: Allocate(email) / Release(email) / List()
        ├─ EmailAllocator  粘性型（动态源）：email → 身份 → URL，同号永远同出口   ← 搬
-       └─ FileAllocator   静态型的管理版：顺序发牌 + 跳过「已跑过号」的出口       ← ★新增
+       └─ FileAllocator   静态型的管理版：顺序发牌                                  ← ★新增
        ⚠️ **多源有序降级**：来源是一个**有序列表**，前一个源不可用就退到下一个   ← ★新增
 
 取用层（搬 gptrgtry，本文档不重复设计）
@@ -1845,43 +2006,6 @@ func (s *OrderedSource) Name() string
 //    降级到下一个源意味着**换了出口** —— 这是「主源不可用」时的兜底，可接受。
 func (s *OrderedSource) Allocate(ctx context.Context, identity string) (Binding, error)
 
-// ── 排除 ──
-
-// Exclusion 是「不能再分配」的出口集合。
-type Exclusion interface {
-    // Contains 该出口是否已经跑过号。
-    Contains(identity string) bool
-}
-
-// ExclusionFunc 把一个函数适配成 Exclusion。
-func ExclusionFunc(fn func(identity string) bool) Exclusion
-
-// StaticExclusion 是内存里的固定集合。
-type StaticExclusion struct { /* ... */ }
-
-// NewStaticExclusion 构造固定集合。
-// 入参：items —— 已跑过号的出口标识。
-// 出参：*StaticExclusion。
-func NewStaticExclusion(items ...string) *StaticExclusion
-
-// Contains 在集合里吗。
-func (e *StaticExclusion) Contains(identity string) bool
-
-// CachedExclusion 是带 TTL 的排除集合（底层从 DB 推导，见 §4.7）。
-type CachedExclusion struct { /* ... */ }
-
-// NewCachedExclusion 构造带缓存的排除集合。
-// 入参：loader —— 加载函数（通常是 `accountpool.Store.BurnedExits`）；
-//       ttl —— 缓存有效期（默认 1m）。
-// 出参：*CachedExclusion。
-func NewCachedExclusion(loader func(ctx context.Context) ([]string, error), ttl time.Duration) *CachedExclusion
-
-// Contains 在集合里吗（缓存未过期直接用；过期则重新加载）。
-func (e *CachedExclusion) Contains(identity string) bool
-
-// Invalidate 让缓存失效（账号退场时立刻调用）。
-func (e *CachedExclusion) Invalidate()
-
 // ── 分配层 ──
 
 // Allocator 是分配层的管理接口。
@@ -1918,18 +2042,17 @@ type FileAllocatorOptions struct {
 type FileAllocator struct { /* ... */ }
 
 // NewFileAllocator 构造静态分配器。
-// 入参：src —— 来源（一般是 FileProvider）；excl —— 排除集合（可为 nil）；
-//       opts —— 可调项。
+// 入参：src —— 来源（一般是 FileProvider）；opts —— 可调项。
 // 出参：*FileAllocator。
-func NewFileAllocator(src Provider, excl Exclusion, opts FileAllocatorOptions) *FileAllocator
+func NewFileAllocator(src Provider, opts FileAllocatorOptions) *FileAllocator
 
 // Allocate 顺序发牌一条代理。
 // 入参：ctx；email。
-// 出参：(url, identity, err) —— 候选池空 / 全部已跑过号 ⇒ 返回错误。
+// 出参：(url, identity, err) —— 候选池空 ⇒ 返回错误。
 //
-// ⚠️ **发牌是顺序的、不重复**（同一池子里的两条代理不发给两个号）。
-// ⚠️ **跳过「已跑过号」的出口** —— 一号一出口，被用过的出口不能再给别的号。
+// ⚠️ **发牌是顺序的**（同一池子里的两条代理不发给同一个号）。
 // ⚠️ **发牌不写文件** —— 绑定落在账号行上（规格 §4.3）。
+// ⚠️ **不做「已跑过号」排除** —— 出口可以共用（D12）。
 func (a *FileAllocator) Allocate(ctx context.Context, email string) (url string, identity string, err error)
 
 // Release 释放一个账号的绑定（把它放回候选池尾部）。
@@ -1947,7 +2070,7 @@ func (a *FileAllocator) List(ctx context.Context) ([]Binding, error)
 | 2 | **代理 URL 不许进日志** | 统一走 `proxy.Redact(url)`（搬 gptrgtry） |
 | 3 | **IPv6 出口也是出口** | 风控不区分 v4/v6，一样会被批量停用 |
 | 4 | **出口 IP 在拿到 token 那一刻就记账** | 不能等整条流程跑完 |
-| 5 | **一号一出口** | 账号行的 `proxy_url` / `proxy_identity` 是**绑定事实源**；退场时把出口记入「已跑过号」（§4.7） |
+| 5 | **一号一身份 ⇒ 同号永远同出口** | 账号行的 `proxy_url` / `proxy_identity` 是**绑定事实源**（identity 由 email 派生 ⇒ 天然一对一）。⚠️ **不要求「一个出口只服务一个号」** —— 出口可以共用 |
 | 6 | **代理文件是只读候选池** | 不建库存表、不写回文件（规格 §4.3） |
 
 ⚠️ **第 1 条的断言**：gptrgtry 的 `httpclient` / `imgapi` 建 client 时如果代理 URL 解析失败会**静默直连**。
@@ -1973,9 +2096,8 @@ src := proxy.NewOrderedSource(
     proxy.NewFileProvider("./data/proxies.txt"),
 )
 
-// 分配层：排除「已跑过号」的出口
-excl := proxy.NewCachedExclusion(store.BurnedExits, time.Minute)
-alloc := proxy.NewFileAllocator(src, excl, proxy.FileAllocatorOptions{})
+// 分配层：顺序发牌（⚠️ 不做「已跑过号」排除 —— 出口可以共用）
+alloc := proxy.NewFileAllocator(src, proxy.FileAllocatorOptions{})
 
 // 导入器直接吃它（接口自动满足）
 imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
@@ -2001,8 +2123,9 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 | `internal/limiter` | **搬** | 令牌桶 / 访问令牌 |
 | `internal/cliconf` | **搬** | CLI 配置（`-key=value` + `${ENV}` 展开） |
 | `internal/authrefresh` | **搬 + 改** | ⚠️ `RefreshOutcome` **要加过期时刻字段**（见 §6.3） |
-| `internal/proxy` | **搬 + 加** | 搬 `FileProvider`/`APIProvider`/`Pool`/`PoolAllocator`/`EmailAllocator`/`Redact`；**加** `FuncProvider`/`OrderedSource`/`FileAllocator`/`Exclusion` |
+| `internal/proxy` | **搬 + 加** | 搬 `FileProvider`/`APIProvider`/`Pool`/`PoolAllocator`/`EmailAllocator`/`Redact`；**加** `FuncProvider`/`OrderedSource`/`FileAllocator` |
 | `internal/pool` | **不搬** | ⚠️ 整套不搬。状态机由 `accountpool` 重新实现（§4.3） |
+| `internal/identity` | **新写** | §4.11 —— 身份档案 + 三个客户端工厂 |
 | `internal/queue` | **新写** | §2 |
 | `internal/worker` | **新写** | §3 |
 | `internal/accountpool` | **新写** | §4 |
@@ -2035,11 +2158,16 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 |---|---|---|---|
 | 1 | `internal/pool` 的 sqlite DDL | **没有 token 过期列** | 加 `access_token_expires_at` / `refresh_token_earliest_refresh_at` / `refresh_token_expires_at`（§4.4.2） |
 | 2 | `authrefresh.RefreshOutcome` | `{AccessToken, RefreshToken, Dead, Reason}` | 加 `AccessTokenExpiresAt` / `RefreshEarliestRefreshAt` / `RefreshExpiresAt`（§6.10 三个时刻） |
-| 3 | `register.Config` | 没有语言 / 时区 / 指纹模板字段 ⇒ **auth client 永远是 zh-CN + Asia/Shanghai** | 加 `Language` / `Timezone` / `FingerprintID`，并让 `register.newClient` 透传 |
+| 3 | `register.Config` | 没有语言 / 时区 / 指纹模板字段 ⇒ **auth client 永远是 zh-CN + Asia/Shanghai** | 加 `Language` / `Timezone` / `UserAgent` / `FingerprintID`，并让 `register.newClient` 透传 |
+| 4 | `browserfp.Template` | 没有 TLS 画像字段 | 加 `TLSProfile`（§4.11.3）；**v1 全部模板的 UA 版本统一到 146**，模板改名 |
+| 5 | 各处「造客户端」的地方 | **各造各的** ⇒ 同一个号在不同环节是不同浏览器 | 全部收敛到 `internal/identity` 的三个工厂（§4.11.2） |
 
-⚠️ **第 3 条很重要**：现在 gptrgtry 的注册与登录**用的是同一套固定 locale**，
+⚠️ **第 3、4、5 条是一件事**：身份档案的统一入口。
+⚠️ **第 3 条特别重要**：注册与登录**用的是同一套固定 locale**，
 指纹模板库里的 `Timezone` 字段**根本没被用上** ⇒ 模板之间只剩 UA 的差别。
 ⇒ 不改这条，「12 个模板」是假的。
+⚠️ **第 5 条是根本**：只要每个环节各自造客户端，「一号一指纹」就只能靠记得传对参数来维持 ——
+而人是会忘的。**收敛到一个入口 ⇒ 不一致在结构上不可能。**
 
 ### 6.4 一处**必须重新考虑**的：TLS profile
 
@@ -2092,7 +2220,7 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
   ④ refresh（30s）
   ⑤ 成功 ⇒ **先落库**（SaveTokens：新 access + 新 refresh + 三个过期时刻）
   ⑥ 再回热池（造快照 + client + 推队列 + 写 fresh→in_use）
-  ⑦ 失败且 invalid_grant ⇒ 落 dead + 摘除 + 释放 client + 记「出口已跑过号」
+  ⑦ 失败且 invalid_grant ⇒ 落 dead + 摘除 + 释放 client
      失败但网络错 ⇒ 保持 need_refresh ⇒ worker 重试 ⇒ 耗尽后由巡检②重新投递
 ```
 
@@ -2122,38 +2250,39 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 状态 worker
   ① 落 suspect（until = now+30m），forbidden_count +1
   ② 达到阈值(3) ⇒ 落 banned
-  ③ 释放 client + 记「出口已跑过号」
+  ③ 释放 client
   ④ banned 后不再回池，等人工
 ```
 
 ---
 
-## §8 需要你拍板的地方
+## §8 决定清单（**已全部定稿**）
 
-> 以下是我在写这份文档时**替我们做的决定**。每一条都给了我的推荐，
-> 但**你否掉哪条我就改** —— 改完再进实现计划。
+> D1–D5 是结构性决定，D6–D12 是细节决定，D13 是讨论中新增的。
+> **全部已由你拍板**，本文档已按定稿改完。
 
-### 8.1 结构性决定（影响大）
+### 8.1 结构性决定
 
-| # | 问题 | 选项 | 我的推荐 |
-|---|---|---|---|
-| **D1** | `internal/pool` 整体搬不搬 | **A 不搬**（我们重写模型/状态机/存储）· B 搬（改造成热池） | **A** —— 它的 DB 租约模型与热池根本冲突 |
-| **D2** | 队列库要不要去重 | **A 不去重**（靠 handler 的二次判定幂等）· B 队列层去重 | **A** —— 规格 §6.5.1 已经用二次判定解决了，加去重是第二套机制 |
-| **D3** | 续期通道并发数 | **A 固定 1** · B 可配 | **A** —— refresh token 轮换 ⇒ 并发续期 = 误杀好号 |
-| **D4** | 「退场通道」改名「状态通道」 | A 改名 · B 保留旧名 | **A** —— 它也承载「成功写回 fresh」，叫退场不准确 |
-| **D5** | 巡检「每轮最多 5 条」的理解 | **A 每类 5 条（合计 15）** · B 合计 5 条 | **A** —— 三类职责性质不同，共享预算会让「清孤儿」挤掉「找待续期」 |
+| # | 问题 | **定稿** |
+|---|---|---|
+| **D1** | `internal/pool` 整体搬不搬 | **不搬** —— DB 租约模型与热池根本冲突；状态机我们重写一遍（语义逐字一致） |
+| **D2** | 队列库要不要去重 | **不去重** —— handler 的二次判定已经保证幂等，再加去重是第二套机制 |
+| **D3** | 续期通道并发数 | **固定 1** —— refresh token 轮换 ⇒ 并发续期 = 误杀好号 |
+| **D4** | 「退场通道」改名 | **改名「状态通道」** —— 它也承载「成功写回 fresh」，叫退场不准确 |
+| **D5** | 巡检「每轮最多 5 条」 | **每类 5 条（合计 15）** —— 共享预算会让「清孤儿」挤掉「找待续期」 |
 
 ### 8.2 细节决定
 
-| # | 问题 | 我的推荐 |
+| # | 问题 | **定稿** |
 |---|---|---|
-| **D6** | 快照里**不带 refresh_token** | 带 —— 它只在续期 worker 里从 DB 现读，不进内存队列 |
-| **D7** | 429 **查不到额度**时怎么办 | 保守当 `cooldown`（用 Retry-After）—— 不乐观回 fresh |
-| **D8** | 队列补一个 `UpdateIf`（原地改快照） | 补 —— 续期后要更新队列里那条快照的 token，且**不改变队列顺序** |
-| **D9** | `Lease.Account` 的类型从 `Account` 换成 `Snapshot` | 换 —— `Account` 里有 refresh_token，不能进请求线程 |
-| **D10** | TLS profile 硬编码 chrome_146 | **模板库砍到 chrome_146 一档**（3 个模板）—— 宁可模板少，不要指纹自相矛盾 |
-| **D11** | 导入器**逐行独立** vs gptrgtry 的**全批单事务** | 逐行独立 —— 规格 §6.8「失败只记这一行，不中断整批」 |
-| **D12** | 「已跑过号」的出口集合**推导式**（查账号表）不建表 | 推导式 —— 账号行是唯一事实源，与「代理文件只读」同一原则 |
+| **D6** | 快照里带不带 refresh_token | **不带** —— 只在续期 worker 里从 DB 现读；**顺带规避「拿着已轮换的旧 token 去续期 ⇒ 好号被判 dead」** |
+| **D7** | 429 查不到额度 | **重试 1~2 次确认**；**401 ⇒ 落 need_refresh 走续期**（不是额度问题）；还查不到 ⇒ **cooldown**（§4.6.2 三条支路） |
+| **D8** | 续期后怎么更新队列里的快照 | **队列加 `UpdateIf` 原地改**（位置不变）；inflight 的号用 `RecordPendingToken` |
+| **D9** | `Lease` 里放什么 | **`Lease{Snapshot, Client}`** —— 请求线程拿不到 refresh_token；client 由池子建一次（顺带修好「每请求换指纹」） |
+| **D10** | 模板库的 TLS 画像 | **12 个模板全保留，UA 版本统一到 146，模板改名，模板加 `TLSProfile` 字段** —— 差异维度（平台/时区/语言/分辨率）一个不少；将来地基能出新版本时**只加模板不改代码** |
+| **D11** | 导入的落库怎么提交 | **两阶段**：并发登录（事务外）→ 剔除重复邮箱 → **单事务批量写** |
+| **D12** | 「已跑过号」的出口怎么记 | **不记** —— **出口可以共用**（我们的出口是按 email 派生的专用身份，不是公用池 IP）⇒ `Exclusion` 整套取消 |
+| **D13** | 身份档案放哪 | **新增 `internal/identity` 库** —— 身份档案 + 三个客户端工厂（登录 / 刷 token / 生图 共用同一套）⇒ **「一号一 IP 一 指纹一 profile」在结构上没法不一致**（§4.11） |
 
 ### 8.3 **还没设计**的（你的清单里那些）
 
@@ -2175,11 +2304,19 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 | 文档 | 管什么 |
 |---|---|
 | `2026-12-03-gptimg2-v1-design.md` | **整体规格**：目标、范围、契约、时序、配置 |
-| **本文档** | **我们加的四个库的落地形态**：包名、函数签名、图谱、使用示例、逻辑细节 |
+| **本文档** | **我们加的五个库的落地形态**：包名、函数签名、图谱、使用示例、逻辑细节 |
 | `2026-12-04-gptimg2-v1-implementation.md` | ⚠️ **已作废**（在设计定稿前抢跑了）—— 定稿后重写 |
 
 ⚠️ **本文档与规格冲突时，以规格为准**（规格是已审过的），
-并把冲突记下来回填到规格里 —— 目前已知的两处：
-① 规格 §6.6 的 `RemoveByID` 在泛型队列里没法实现（§2.2）⇒ 改成 `RemoveIf` + `Pool.RemoveAccount`；
-② 规格 §6.5.6 写「channel 有界 + 背压」，§6.6 写「队列用 mutex+Cond」
-⇒ **统一成队列库**（worker 通道也是 `queue.Queue[T]`，容量 1024）。
+并把冲突记下来回填到规格里 —— 目前已知的四处：
+
+| # | 冲突 | 怎么改 |
+|---|---|---|
+| ① | 规格 §6.6 的 `RemoveByID` 在泛型队列里没法实现（`T` 没有 `ID` 字段） | 改成 `RemoveIf(pred)` + `accountpool.Pool.RemoveAccount(id)` 包装 |
+| ② | 规格 §6.5.6 写「channel 有界 + 背压」，§6.6 写「队列用 mutex+Cond」 | **统一成队列库** —— worker 通道也是 `queue.Queue[T]`，容量 1024 |
+| ③ | 规格 §6.9 写「退场时把出口记入『已跑过号』集合」 | **已删** —— D12 定稿：**出口可以共用**，没有「已跑过号」的集合、没有排除表 |
+| ④ | 规格 §6.1 把 worker 通道叫「退场通道」 | **改名「状态通道」** —— D4 定稿：它也承载「成功写回 fresh」 |
+
+⚠️ **另一处方向性的补充**（不是冲突，是规格没写的）：
+规格 §3 定了「一号一 IP 一 指纹」，但**没有定「身份档案从哪来、谁造客户端」**
+⇒ 本文档新增 `internal/identity`（§4.11）：**所有环节的客户端统一从账号行推身份档案来造**。
