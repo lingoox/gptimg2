@@ -3,17 +3,13 @@
 
 ⚠️ **公开前必须跑这个** —— gptrgtry 的历史里留过这些真值。
 
-替换表（每条都注明是什么、为什么敏感）：
+⚠️ **真值表不在这个文件里** —— 它写在 `tools/secret_map.local.json`
+（已 gitignore）。理由很直接：替换表里写的就是要删掉的真值，
+把它硬编码进工具等于把真值抄了一份进仓库。
 
-| 原值 | 替换为 | 是什么 |
-|---|---|---|
-| `203.0.113.121` | `203.0.113.121` | ⚠️**直连出口 = 广东移动（作者家庭宽带公网 IP）** —— 最敏感 |
-| `203.0.113.170` | `203.0.113.170` | 真实代理出口（美国 LA 机房 AS213169） |
-| `203.0.113.116` | `203.0.113.116` | 真实代理出口（香港 AS61112） |
-| `00000000-0000-4000-8000-000000000000` | `00000000-0000-4000-8000-000000000000` | 真实 OpenAI SDK `this.sid` 会话 id |
-| `lingoox@users.noreply.github.com` | `lingoox@users.noreply.github.com` | 作者真实邮箱（文档正文里的） |
+替换表的每一行长这样：
 
-⇒ `203.0.113.0/24` 是 RFC 5737 保留的**文档专用网段**，永远不可路由 ⇒ 天然的占位符。
+    {"old": "<真值>", "new": "<占位符>", "why": "<这是什么>"}
 
 用法：
     python tools/redact.py files  <路径>...   # 改工作树里的文件
@@ -24,14 +20,14 @@ import os
 import re
 import sys
 
-REPLACEMENTS = [
-    ("203.0.113.121", "203.0.113.121", "作者家庭宽带公网 IP（直连出口）"),
-    ("203.0.113.170", "203.0.113.170", "真实代理出口（美国 LA）"),
-    ("203.0.113.116", "203.0.113.116", "真实代理出口（香港）"),
-    ("00000000-0000-4000-8000-000000000000", "00000000-0000-4000-8000-000000000000",
-     "真实 OpenAI SDK 会话 id"),
-    ("lingoox@users.noreply.github.com", "lingoox@users.noreply.github.com", "作者真实邮箱（文档正文）"),
-]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secretmap  # noqa: E402
+
+
+def replacements():
+    """返回 [(old, new, why), ...] —— 从本地（gitignore 的）替换表读。"""
+    return secretmap.load()
+
 
 # ⚠️ **提交元数据里的邮箱**（每个 commit 的 author）不在替换表里 ——
 #    那要重写全部提交，代价大；作者邮箱公开在开源项目里很常见。
@@ -40,7 +36,7 @@ REPLACEMENTS = [
 def redact_text(text):
     """返回 (新文本, 命中列表)。"""
     hits = []
-    for old, new, why in REPLACEMENTS:
+    for old, new, why in replacements():
         n = text.count(old)
         if n:
             hits.append((old, new, why, n))
@@ -78,11 +74,15 @@ def cmd_files(paths):
 
 def cmd_check(paths):
     total = 0
+    table = replacements()
+    if not table:
+        secretmap.note()
+        return 1
     for path in paths:
         if not os.path.isfile(path):
             continue
         text = open(path, encoding="utf-8", errors="replace").read()
-        for old, new, why in REPLACEMENTS:
+        for old, new, why in table:
             n = text.count(old)
             if n:
                 print("  %-42s x%-3d  %s" % (old, n, why))
@@ -96,7 +96,7 @@ def cmd_filter():
     pairs = "\n".join(
         '  printf "%%s\\n" "$c" | sed -e "s/%s/%s/g" | git hash-object -w --stdin'
         % (re.escape(old).replace("/", r"\/"), new)
-        for old, new, _ in REPLACEMENTS
+        for old, new, _ in replacements()
     )
     print(
         """git filter-branch --index-filter '

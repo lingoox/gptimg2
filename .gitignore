@@ -37,6 +37,12 @@ secret/
 *.secret
 *.token
 tokens.json
+# ── Python 缓存 ───────────────────────────────────────────────
+__pycache__/
+*.pyc
+# ── 脱敏替换表（**里面写的就是要删掉的真值** ⇒ 绝不入库）────────
+tools/secret_map.local.json
+tools/*.local.json
 # ── 运行时数据（数据库 / 临时上传 / 日志）──────────────────────
 data/
 *.db

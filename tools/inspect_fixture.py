@@ -2,21 +2,23 @@
 """检查 sentinel fixture 里每个 base64 字段解出来后藏着什么。
 
 用法：python tools/inspect_fixture.py <fixture.json>
+
+⚠️ 要查的真值从 `tools/secret_map.local.json` 读（已 gitignore）——
+   本文件里不写真值。
 """
 import base64
 import io
 import json
+import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secretmap  # noqa: E402
+
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-SENSITIVE = {
-    "sid": "00000000-0000-4000-8000-000000000000",
-    "device_id": "11111111-1111-4111-8111-111111111111",
-    "home_ip": "203.0.113.121",
-    "proxy_ip": "203.0.113.170",
-}
+SENSITIVE = {old: why for old, _new, why in secretmap.load()}
 
 
 def b64_any(s):
@@ -44,9 +46,9 @@ def show(path):
         text = raw.decode("utf-8", errors="replace")
         print("\n[%s] 解码后 %d 字节" % (k, len(raw)))
         hits = []
-        for label, needle in SENSITIVE.items():
+        for needle, why in SENSITIVE.items():
             if needle in v or needle in text:
-                hits.append(label)
+                hits.append(why)
         print("    敏感命中：%s" % (", ".join(hits) if hits else "无"))
         if text.startswith("[") or text.startswith("{"):
             try:

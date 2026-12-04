@@ -21,20 +21,16 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secretmap  # noqa: E402
+
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 REPO = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else \
     r"D:\lingoox_workspace\gptrgtry\.claude\worktrees\feature+p2-imgapi-fingerprint-templates"
 
-# 已知的具体真值（脱敏表）
-KNOWN = [
-    "203.0.113.121",
-    "203.0.113.170",
-    "203.0.113.116",
-    "00000000-0000-4000-8000-000000000000",
-    "11111111-1111-4111-8111-111111111111",
-    "lingoox@users.noreply.github.com",
-]
+# 已知的具体真值 —— **从本地（gitignore 的）替换表读，不写在本文件里**
+KNOWN = [old for old, _new, _why in secretmap.load()]
 
 # 解码后要再查的形状
 SHAPES = [
