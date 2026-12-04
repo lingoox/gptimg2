@@ -186,9 +186,21 @@ proxy:
 # A. 分隔符格式（沿用 gptfree.txt 的写法）
 email----password----totp_secret
 
-# B. JSONL
+# B. JSONL（可携带身份信息）
 {"email":"...","password":"...","totp_secret":"..."}
+{"email":"...","access_token":"...","refresh_token":"...","device_id":"...","fingerprint_id":7}
 ```
+
+⚠️ **JSONL 可选字段**（O3② 定）：
+
+| 字段 | 给了 | 没给 |
+|---|---|---|
+| `password` + `totp_secret` | 走**登录**流程拿 token | — |
+| `access_token` + `refresh_token` | **直接落库**，不登录 | — |
+| `device_id` + `fingerprint_id` | **复用这台设备**（注册产物复用 ⇒ 「注册那台设备 = 生图那台设备」） | 系统重新分配（轮询模板 + 新生成 device_id） |
+
+⚠️ **两种记录可以混在同一个文件里**。
+⚠️ **没给 `access_token` 也没给 `password`** ⇒ 这一行无意义 ⇒ 记为失败（分类：缺少凭据）。
 
 ### 5.2 入场流程（每个号串行）
 
@@ -671,7 +683,7 @@ DB 里被禁用的号，队列里可能还有快照。
 | 方法 | 路径 | 说明 | 现状 |
 |---|---|---|---|
 | POST | `/v1/images/generations` | OpenAI 兼容生图（`model`/`prompt`/`n`/`size`） | ✅ 已有（`internal/gateway`） |
-| GET | `/v1/usage` | 按 token 查用量（次数 / 当天 / 7 天 / 30 天） | ⚠️ **要新增**（`UsageQuerier` 已存在，只是没挂路由） |
+| GET | `/v1/usage` | 按 token 查用量 | ⚠️ **要新增**（`UsageQuerier` 已存在，只是没挂路由）。口径见 §8.2 |
 | GET | `/healthz` | 账号池状态：各状态计数、可用号数、总额度分布 | ⚠️ **要新增** |
 | — | `/` (控制台) | 内嵌静态页，见 §10 | ⚠️ **要新增** |
 
@@ -686,8 +698,9 @@ DB 里被禁用的号，队列里可能还有快照。
 
 | 项 | 决定 |
 |---|---|
-| 返回 | 默认 `b64_json`；请求带 `mode=url`（或配置开启）时落盘返 URL（目录 `data/images/`，表里存路径） |
-| 多图 | `n>1` → 拆 n 个单请求 → 分发 n 个号 → 聚合 |
+| 返回 | 用 OpenAI 标准的 `response_format`：不传 / `b64_json` ⇒ 下载上游文件转 base64；`url` ⇒ **直接返上游的资产 URL**。⚠️ **不落盘**（O6② 定）⇒ 规格 §11 的 `images_dir` 不需要 |
+| 多图 | `n>1` → 拆 n 个单请求 → 分发 n 个号 → **并行**执行 → 聚合。`n > 10` ⇒ **400 参数错** |
+| 多图的部分失败 | **等全部完成**（不 fail-fast —— 请求已经发出去了，上游照跑）；**全部成功才 200**；有失败 ⇒ 返回第一个失败的错误码（对外仍是标准错误体，OpenAI 兼容不破）；⚠️ **已成功的那几张如实记 usage**（额度确实消耗了 ⇒ 账实相符） |
 | 鉴权 | Bearer 访问令牌；令牌不对 → **401** |
 | 限流 | 令牌桶，按 token id 计桶；超限 → **429** + `Retry-After` |
 | 白名单 | 来源 IP；不在 → **403** |
@@ -723,10 +736,51 @@ serve:
     ├─ 续期消费者    单 goroutine      单一 channel ⇒ 同一账号不会被同时 refresh
     ├─ 退场消费者    单 goroutine      403/429/额度/5xx ⇒ 状态落回 SQLite
     ├─ 定期巡查      每 5s，每轮 ≤5 条 清孤儿 / 找待续期 / 到期回池
-    └─ 额度巡检      每 N 分钟         刷 image_gen 额度（不消耗次数）
+    ├─ 额度巡检      每 N 分钟         刷 image_gen 额度（不消耗次数）
+    └─ 上游文件清理  每 1 分钟          删到期未删的上游资产（O6③ 定）
 ```
 
-⚠️ **三个后台循环不是三份代码，是一条流水线上的三段**：续期/退场是**事件驱动**（被 401/403/429 触发），巡查是**时间驱动**（扫库）。两者会撞上同一个账号 ⇒ 靠 §6.5.1 的「消费时二次判定」去重。
+⚠️ **这些后台循环不是各自的代码，是同一条流水线上的几段**：续期/退场是**事件驱动**（被 401/403/429 触发），巡查/额度巡检/文件清理是**时间驱动**（扫库）。事件驱动与时间驱动会撞上同一个账号 ⇒ 靠 §6.5.1 的「消费时二次判定」去重。
+
+### 8.2 用量口径（O8 定）
+
+**记录粒度 = 子请求**，一次 HTTP 调用产生 n 条（n 个子请求各一条），共用一个 `request_id`：
+
+```sql
+CREATE TABLE IF NOT EXISTS usage_records (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT    NOT NULL,     -- 一次调用的 id（UUID）⇒ n 个子请求共用
+    token_id   INTEGER NOT NULL,     -- 调用方（哪个 API Key）
+    account_id INTEGER NOT NULL,     -- 用掉的账号
+    images     INTEGER NOT NULL DEFAULT 0,   -- 这个子请求生成几张（0 或 1）
+    ok         INTEGER NOT NULL,              -- 0/1
+    error_kind TEXT,                          -- 失败时的类别（诊断用）
+    created_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_token_time   ON usage_records(token_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_account_time ON usage_records(account_id, created_at);
+```
+
+| 口径 | 算法 | 用途 |
+|---|---|---|
+| **调用数** | `COUNT(DISTINCT request_id)` | 今天被调用了几次 |
+| **成功图数** | `SUM(images)` | **账单口径**（图确实生成了，额度确实消耗了） |
+| **失败数** | `COUNT(*) - SUM(ok)` | **健康度口径**（成功率） |
+
+⚠️ **⚠️ 账实相符 ≠ 账实相等**：一次 n=5 的调用只成功 3 张 ⇒ 调用方收到错误、**拿不到图**，但我们记 **3 张成功** —— 额度确实消耗了 3 张。
+⚠️ **账号维度也记** ⇒ `SUM(images) GROUP BY account_id` ⇒ 哪个号贡献了多少产能、哪个号在拖后腿。
+
+`GET /v1/usage` 返回（**非 OpenAI 标准端点**，格式自定）：
+
+```json
+{
+  "requests": 120,
+  "images": 115,
+  "failed": 5,
+  "period": { "day": 10, "week": 63, "month": 240 },
+  "by_account": [ {"account_id": 42, "images": 30} ]
+}
+```
 
 **续航链路（401）**：请求遇 401 → 号投给续期消费者 → refresh 成功 ⇒ **先落库（§6.5.3）** → 更新快照 → 直接回队列；失败 ⇒ `dead`（落库，永不回池）。
 
@@ -772,6 +826,14 @@ serve:
 
 **多图 × 参考图的未决点**：拆成 n 个子请求后，参考图要传 n 次。`file_id` 能否跨请求复用（`prepare_image_upload_ids` 暗示它是 prepare 级的）**未实测**。保守设计：一次请求内上传一次；n 图场景上传 n 次。
 
+**删除（v1 需要，O6③ 定）**：ChatGPT 每个账号的云存储只有 **500MB**，占用的既有用户上传的图、也有 ChatGPT 生成的图
+⇒ **必须及时删**，否则账号的存储被占满 ⇒ 后续生图直接失败（而且是「号看着还活着但生不了图」这种最难查的故障）。
+
+⚠️ **删除端点未探明** —— 上传的三步是明确的（§9 表格），**删除的端点与语义没有**。
+候选形态是 `DELETE /backend-api/files/{file_id}`，**必须实测确认**（记进 §13 的 U1）。
+
+**保留期**：生成的图**先留一段时间**再删（O6③ 定）⇒ 保留期必须 ≥ 上游资产 URL 的有效期（U2 待实测）⇒ 先定 2 小时。
+
 **参考实现**：`new_aurora/internal/chatgpt/files.go`（三步上传）+ `sse.go`（`GeneratePictureConversationImagesWithReferences`）；
 最权威的抓包记录：`_research/chatgpt2api/docs/upstream-capture-2026-11-16.md`（§image-edit 段）。
 
@@ -787,9 +849,9 @@ serve:
 |---|---|
 | 账号池 | 表格：邮箱 / 状态（可用·冷却·额度用尽·待续期·隔离·封禁·死）/ 剩余额度 / 重置时间 / 出口 IP / 指纹模板 / token 剩余有效期 / 最近错误 |
 | 账号操作 | 禁用 / **解禁（先 refresh 探针验证 + 可换出口，再回池）** / 抹除（删行 + 抹 token）/ 重新导入换 token ⚠️ **使用中的号一律拒绝（409）** |
-| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量 |
+| 容量 | 总生图容量（各账号 `remaining` 之和）、当天 / 7 天 / 30 天生图量。⚠️ **必须同时显示「额度采集时间」** —— 额度是定时巡检来的（默认 120 分钟），不是实时的 |
 | 加账号 | 表单：邮箱 / 密码 / TOTP / 出口身份 → 后台跑登录流程 → 异步回填结果 |
-| API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量 |
+| API Key | 创建（明文只显示一次）/ 列表 / 吊销 / 用量。⚠️ **只做速率限流，不做总额度**（O7 定）⇒ key 带 `name` / `created_at` / `disabled` / 每 key 的速率配置 |
 | 健康 | **内存队列水位（当前 / 目标）**、各状态计数、可用号数、worker 最近一轮结果 |
 
 **加账号是长耗时**（登录 ~10~20s + MFA）⇒ 提交后立刻返回任务 id，页面轮询状态，不能同步阻塞 HTTP 请求。
@@ -802,7 +864,7 @@ serve:
 
 ```yaml
 server:   { port: 8080, public_base: "" }
-storage:  { sqlite: "./data/gptimg2.db", images_dir: "./data/images" }
+storage:  { sqlite: "./data/gptimg2.db", upstream_retention: "2h" }   # ⚠️ 不落盘 ⇒ 没有 images_dir
 accounts: { list: "./data/accounts.txt", format: "auto" }   # auto | sep | jsonl
 proxy:
   sources:                       # 有序列表：ipv6 优先，resin 备用
@@ -873,6 +935,9 @@ admin:   { token: "${ADMIN_TOKEN}" }   # 控制台管理令牌;只走环境变�
 | R8 | **refresh token 每次使用都轮换** ⇒ 并发续期会把好号误判成死号 | 单一续期通道 + 单一消费者 + 消费时二次判定（§6.5.1）；且**先落库后回队列**（§6.5.3） |
 | R9 | **躺着没被用过的号会静默过期**（10 天后 token 全废） | 定期巡查职责②：扫到剩余 <24h 就投续期通道（§6.5.7） |
 | R10 | **429 归因错误**：把「额度用完」当成「请求频繁」，号被无限期冷却 | 每次 429 都查额度再定状态（§6.5.4） |
+| U1 | **上游删除资产的端点与语义未实测**（上传的三步是明确的，删除不是） | 候选 `DELETE /backend-api/files/{file_id}`，**v1 验收必须实测**；未探明前清理 worker 先按「只记账不删」跑 |
+| U2 | **上游资产 URL 的形态与有效期未实测** | 保留期（默认 2h）必须 ≥ URL 有效期 ⇒ 实测后调整；⚠️ URL 会过期 ⇒ 要不要在响应里标注，要一并定 |
+| U3 | **账号云存储 500MB 上限** —— 不及时删上游文件 ⇒ 生图直接失败 | `upstream_files` 账本 + 保留期清理 worker + **存储压力兜底**（某账号未删字节逼近上限 ⇒ 立刻清最老的） |
 
 ---
 

@@ -1629,6 +1629,87 @@ func (i *Inspector) Inspect(ctx context.Context) (int, error)
 
 ⚠️ **③要保留 `forbidden_count`** —— 反复 403 的号跨窗口累计，最终转 `banned`。
 
+#### 4.6.4 额度巡检 handler
+
+```go
+// QuotaTask 是一个额度巡检任务。
+type QuotaTask struct {
+    // ID 账号 id。
+    ID int64
+}
+
+// QuotaHandler 刷账号的生图额度。
+type QuotaHandler struct { /* ... */ }
+
+func NewQuotaHandler(opts QuotaOptions) *QuotaHandler
+
+// Handle 查一次额度并落库。
+// 入参：ctx（带超时）；t。
+// 出参：error。
+//
+// ⚠️ **只对非 dead/banned/disabled 的号刷**（规格 §8）。
+// ⚠️ **不消耗生图次数**（走 conversation/init，不是生图）。
+// ⚠️ **Remaining == nil 是「未知」不是 0** ⇒ 落库时保持 NULL。
+func (h *QuotaHandler) Handle(ctx context.Context, t QuotaTask) error
+```
+
+⚠️ **它打上游** ⇒ N 个号 × 每 120 分钟 ⇒ **必须限并发**（别把上游打爆）。
+⚠️ **额度数据是陈旧的**（最多旧一个巡检周期）⇒ 控制台**必须显示「额度采集时间」**（O8）。
+
+#### 4.6.5 上游文件清理 handler
+
+```go
+// UpstreamFileTask 是一个待删的上游资产。
+type UpstreamFileTask struct {
+    // FileID 上游资产 id。
+    FileID string
+    // AccountID 拥有它的账号（删要用它的身份）。
+    AccountID int64
+    // Bytes 资产大小（用于存储压力兜底）。
+    Bytes int64
+}
+
+// UpstreamFileHandler 清理上游云存储里的资产。
+type UpstreamFileHandler struct { /* ... */ }
+
+func NewUpstreamFileHandler(opts UpstreamFileOptions) *UpstreamFileHandler
+
+// Handle 删一个上游资产。
+// 入参：ctx；t。
+// 出参：error —— 删失败 ⇒ 走 worker 重试；连续失败 ⇒ 记账 + 告警。
+//
+// ⚠️ **删除端点未探明**（规格 §13 U1）—— 候选 `DELETE /backend-api/files/{file_id}`。
+// ⚠️ **删除要用账号自己的身份**（identity.AuthClient）⇒ 同一出口、同一浏览器。
+func (h *UpstreamFileHandler) Handle(ctx context.Context, t UpstreamFileTask) error
+```
+
+**上游文件账本**（新表，规格 §9 + O6③）：
+
+```sql
+CREATE TABLE IF NOT EXISTS upstream_files (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL,
+    file_id     TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,      -- 'uploaded' | 'generated'
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMP NOT NULL,
+    deleted_at  TIMESTAMP             -- NULL = 还没删
+);
+CREATE INDEX IF NOT EXISTS idx_uf_account ON upstream_files(account_id, deleted_at);
+```
+
+**清理逻辑**（每 1 分钟一轮）：
+
+```
+① 按保留期捞：created_at < now - retention 且 deleted_at IS NULL
+② ⚠️ **存储压力兜底**：若某账号「未删字节数」逼近 500MB（阈值可配，默认 400MB）
+   ⇒ **不等保留期**，立刻清该账号最老的文件
+   ⇒ 否则会出现「号看着还活着、但生不了图」—— 最难查的那类故障
+③ 调上游删除 ⇒ 成功记 deleted_at；失败 ⇒ worker 重试
+```
+
+⚠️ **保留期必须 ≥ 上游资产 URL 的有效期**（规格 §13 U2 待实测）⇒ 先定 2 小时。
+
 ### 4.7 退场时的资源处置
 
 | 资源 | 处置 | 为什么 |
@@ -1649,16 +1730,26 @@ func (i *Inspector) Inspect(ctx context.Context) (int, error)
 ### 4.8 入场（导入）
 
 ```go
-// ImportRecord 是清单里的一行。
+// ImportRecord 是清单里的一行（**JSONL 格式**）。
+//
+// ⚠️ **两种记录可以混在同一个文件里**：
+//   - 给了 password + totp_secret ⇒ 走**登录**流程拿 token
+//   - 给了 access_token + refresh_token ⇒ **直接落库**，不登录
 type ImportRecord struct {
-    Email       string `json:"email"`
-    Password    string `json:"password"`
-    TOTPSecret  string `json:"totp_secret"`
-    AccessToken string `json:"access_token"`
+    // Email 必填。
+    Email string `json:"email"`
+    // Password / TOTPSecret 给了就走登录流程。
+    Password   string `json:"password"`
+    TOTPSecret string `json:"totp_secret"`
+    // AccessToken / RefreshToken 给了就直接落库（已经登录好的号）。
+    AccessToken  string `json:"access_token"`
     RefreshToken string `json:"refresh_token"`
-    DeviceID    string `json:"device_id"`
-    FingerprintID int  `json:"fingerprint_id"`
-    ProxyURL    string `json:"proxy_url"`
+    // DeviceID / FingerprintID 给了就**复用这台设备**
+    // （注册产物复用 ⇒ 「注册那台设备」= 「生图那台设备」）。
+    DeviceID      string `json:"device_id"`
+    FingerprintID int    `json:"fingerprint_id"`
+    // ProxyURL / ProxyIdentity 手工指定的代理绑定（不填则向分配器要）。
+    ProxyURL      string `json:"proxy_url"`
     ProxyIdentity string `json:"proxy_identity"`
 }
 
@@ -1924,7 +2015,7 @@ authCli, err := idn.AuthClient()
 > **依赖**：无业务依赖（只用 `util` 的日志/脱敏）。
 > 对应规格 §4（代理库）。gptrgtry 已有 `FileProvider` / `APIProvider` / `Pool` / `PoolAllocator` / `EmailAllocator` / `Redact` —— **搬**；本节新增三个件。
 
-### 5.1 三层结构
+### 5.1 两层结构
 
 ```
 来源层（只读，回答「有哪些代理」）
@@ -1939,10 +2030,20 @@ authCli, err := idn.AuthClient()
        ├─ EmailAllocator  粘性型（动态源）：email → 身份 → URL，同号永远同出口   ← 搬
        └─ FileAllocator   静态型的管理版：顺序发牌                                  ← ★新增
        ⚠️ **多源有序降级**：来源是一个**有序列表**，前一个源不可用就退到下一个   ← ★新增
-
-取用层（搬 gptrgtry，本文档不重复设计）
-  └─ Pool —— 探活 + 出口 IP 去重 + 跨进程状态（used ips 文件）
 ```
+
+⚠️ **只有两层 —— 取用层整个取消**（O4 定）：
+gptrgtry 的取用层 `Pool` = **探活 + 出口 IP 去重 + 跨进程已用状态**，
+这三样**我们全不要**：
+
+| 原本的 | 为什么不要 |
+|---|---|
+| 探活 | ⚠️ **「坏代理」的代价已被「逐行失败隔离」兜住**（D11）—— 登录失败只丢那一行。多一次探活 = 多一次网络往返 + 每个号入场慢几十秒 |
+| 出口 IP 去重 | **出口可以共用**（D12）⇒ 「一号一未用出口」这个约束不存在 |
+| 跨进程已用状态 | 同上 ⇒ 没有「已用」要记 |
+
+⚠️ **代价（说清楚）**：文件里若有坏代理，它**永远留在候选池**（没有状态记它坏）⇒ 会被反复发给新账号
+⇒ **导入失败率 ≈ 代理池的脏率**。但文件是运营手里的**只读输入** ⇒ 运营自己清文件。
 
 ### 5.2 新增件的导出 API
 
@@ -2030,10 +2131,6 @@ type Allocator interface {
 
 // FileAllocatorOptions 是静态分配器的可调项。
 type FileAllocatorOptions struct {
-    // ProbeURLs 探活用的 URL 列表（分配时探一次）。空 = 不探活。
-    ProbeURLs []string
-    // ProbeTimeout 探活超时。默认 5s。
-    ProbeTimeout time.Duration
     // Logger 日志器。
     Logger *slog.Logger
 }
@@ -2072,6 +2169,7 @@ func (a *FileAllocator) List(ctx context.Context) ([]Binding, error)
 | 4 | **出口 IP 在拿到 token 那一刻就记账** | 不能等整条流程跑完 |
 | 5 | **一号一身份 ⇒ 同号永远同出口** | 账号行的 `proxy_url` / `proxy_identity` 是**绑定事实源**（identity 由 email 派生 ⇒ 天然一对一）。⚠️ **不要求「一个出口只服务一个号」** —— 出口可以共用 |
 | 6 | **代理文件是只读候选池** | 不建库存表、不写回文件（规格 §4.3） |
+| 7 | **不探活** | 坏代理的失败由「逐行失败隔离」兜住（D11）；探活只是提前发现，代价是每次分配多一次网络往返 |
 
 ⚠️ **第 1 条的断言**：gptrgtry 的 `httpclient` / `imgapi` 建 client 时如果代理 URL 解析失败会**静默直连**。
 ⇒ 我们在 `accountpool` 的 client 工厂里加一道断言。
@@ -2119,7 +2217,7 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 | `internal/totp` | **搬** | TOTP 计算 |
 | `internal/imgapi` | **搬** | 生图协议逆向（sentinel → finalize → conversation → 下载） |
 | `internal/imgquota` | **搬** | 额度探针 |
-| `internal/usage` | **搬** | 用量统计 |
+| `internal/usage` | **搬 + 改** | 用量统计。⚠️ **记录粒度改成「子请求 + request_id」**（O8）⇒ 三个口径：调用数 / 成功图数 / 失败数 |
 | `internal/limiter` | **搬** | 令牌桶 / 访问令牌 |
 | `internal/cliconf` | **搬** | CLI 配置（`-key=value` + `${ENV}` 展开） |
 | `internal/authrefresh` | **搬 + 改** | ⚠️ `RefreshOutcome` **要加过期时刻字段**（见 §6.3） |
@@ -2128,7 +2226,9 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 | `internal/identity` | **新写** | §4.11 —— 身份档案 + 三个客户端工厂 |
 | `internal/queue` | **新写** | §2 |
 | `internal/worker` | **新写** | §3 |
-| `internal/accountpool` | **新写** | §4 |
+| `internal/accountpool` | **新写** | §4（含 §4.11 的 `internal/identity`） |
+| `internal/usage`（新表） | **新写** | `usage_records` —— 子请求粒度（O8） |
+| `internal/usage`（新表） | **新写** | `upstream_files` —— 上游资产账本（O6③） |
 | `internal/gateway` | **搬 + 改** | 路由、鉴权、白名单、限流、多图拆分、错误映射**全留**；只改依赖指向 `accountpool` |
 | `internal/app` | **新写** | 装配层（起 store / pool / gateway / 控制台） |
 | `internal/web` | **新写** | 控制台 |
@@ -2254,6 +2354,22 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
   ④ banned 后不再回池，等人工
 ```
 
+### 7.5 一次生图产生的上游资产
+
+```
+生图成功 ⇒ 上游给了资产（file_id）
+  ⇒ 记进 upstream_files（account_id / file_id / kind='generated' / bytes）
+  ⇒ 返给调用方：
+     - response_format=url    ⇒ 直接返上游的资产 URL（**不下载、不落盘**）
+     - response_format=b64_json ⇒ 下载上游文件 → base64 → 响应（**不落盘**）
+上游文件清理 worker（每 1 分钟）
+  ⇒ 到保留期（默认 2h）⇒ 调上游删除 ⇒ 记 deleted_at
+  ⇒ ⚠️ **存储压力兜底**：某账号未删字节逼近 500MB ⇒ 立刻清最老的
+```
+
+⚠️ **⚠️ 这个环节有两处未实测**（规格 §13 U1/U2）：删除端点、上游 URL 的有效期。
+⇒ **v1 验收必须实测**：不然后面这两块是猜的。
+
 ---
 
 ## §8 决定清单（**已全部定稿**）
@@ -2284,18 +2400,38 @@ imp := accountpool.NewImporter(store, alloc, accountpool.ImportOptions{...})
 | **D12** | 「已跑过号」的出口怎么记 | **不记** —— **出口可以共用**（我们的出口是按 email 派生的专用身份，不是公用池 IP）⇒ `Exclusion` 整套取消 |
 | **D13** | 身份档案放哪 | **新增 `internal/identity` 库** —— 身份档案 + 三个客户端工厂（登录 / 刷 token / 生图 共用同一套）⇒ **「一号一 IP 一 指纹一 profile」在结构上没法不一致**（§4.11） |
 
-### 8.3 **还没设计**的（你的清单里那些）
+### 8.3 其它八项（**已全部定稿**）
 
-| # | 主题 | 状态 |
+| # | 主题 | **定稿** |
 |---|---|---|
-| **O1** | **控制台形态** | ❌ 未设计（页面有哪些、能不能操作、要不要鉴权） |
-| **O2** | **多图 × 参考图** | ❌ 未设计（`n>1` 现在是串行，要不要并行？参考图几个？） |
-| **O3** | **账号注册整条链路** | ❌ 未设计（邮箱从哪来、注册多少、注册产物怎么进清单） |
-| **O4** | **代理库 file 型「做好管理」** | 🟡 只设计了分配层（`FileAllocator` + 排除集合），**控制台怎么管**未定 |
-| **O5** | **补号从哪来** | ❌ 未设计（规格 §6.8 写「v1 不做自动补号」—— 那手动补号的路径是什么？） |
-| **O6** | **生图返回形态** | ❌ 未设计（base64？URL？url 有效期？多图怎么排？） |
-| **O7** | **apikey 管理** | ❌ 未设计（网关侧的调用方凭据怎么发、怎么存、怎么限） |
-| **O8** | **用量口径** | ❌ 未设计（按什么计？图片数？请求数？按调用方还是按账号？） |
+| **O1** | **控制台形态** | 单页 HTML（`embed`，原生 JS + `fetch` 轮询，**无 npm 构建**）+ `/admin/*` JSON API + `ADMIN_TOKEN` 鉴权，与 `/v1/*` **同端口**。端点表见 §8.4。**加账号的「出口身份」是只读回显**（identity 由 email 派生，手填会破坏「同号永远同出口」）；**不做代理池明细页**（与「不建库存表」一致） |
+| **O2** | **多图 × 参考图** | **并行**执行（`n > 10` ⇒ 400）；**等全部完成、全成功才 200**，有失败则返回第一个失败的错误码，**已成功的张数如实记 usage**。参考图 **v1 不做**（规格 §2.2） |
+| **O3** | **账号注册整条链路** | **`register` + `mailbox` 这轮搬进来但不接线**（v1 不提供任何触发入口）；**清单 JSONL 扩展成能携带身份**（`device_id` / `fingerprint_id` / `access_token` / `refresh_token`）⇒ 注册产物复用与「已登录好的号直接进池」都有了 |
+| **O4** | **代理库 file 型「做好管理」** | **不做出口去重、不做跨进程状态、不做探活** ⇒ **取用层整个取消，代理库从三层变两层**（§5.1）；候选池启动时**按 URL + 出口 IP 合并去重**；文件是只读输入，坏代理由运营自己清 |
+| **O5** | **补号从哪来** | ① **批量**（清单 → `gptimg2 import`，**先实现**）② **单个**（控制台表单，**预留**，端点契约先定、实现往后）。两条路共用同一套登录流程。v1 不做自动补号 |
+| **O6** | **生图返回形态** | 用 OpenAI 标准的 **`response_format`**（不传 / `b64_json` / `url`）；`url` 模式**直接返上游的资产 URL、不落盘** ⇒ 规格 §11 的 `images_dir` 去掉；上游文件**保留一段时间再删**（默认 2h）+ **存储压力兜底**（逼近 500MB ⇒ 立刻清最老的）；新表 **`upstream_files`** 记 `file_id` |
+| **O7** | **apikey 管理** | `gsk_<32位随机>`，**只存 SHA-256 哈希**；带 `name` / `created_at` / `disabled` / 每 key 速率；**只做速率限流，不做总额度**；软删吊销；明文只显示一次 |
+| **O8** | **用量口径** | **子请求粒度 + `request_id`**；三个口径：**调用数**（`COUNT(DISTINCT request_id)`）· **成功图数**（`SUM(images)`，账单口径）· **失败数**（健康度口径）；账号维度也记；**保留额度巡检**（120 分钟）+ 控制台显示「额度采集时间」 |
+
+### 8.4 控制台端点表（O1）
+
+| 方法 | 路径 | 用途 | 备注 |
+|---|---|---|---|
+| GET | `/` | 控制台单页 | `embed` 进二进制；列表 5s / 健康 3s 轮询 |
+| GET | `/admin/accounts` | 账号列表 | 分页 + 按状态筛选 + 排序 |
+| GET | `/admin/accounts/{id}` | 账号详情 | 含最后错误、额度、出口、指纹 |
+| POST | `/admin/accounts/{id}/disable` | 禁用 | `in_use` ⇒ **409** |
+| POST | `/admin/accounts/{id}/enable` | **解禁** | ⚠️ **异步**（先 refresh 探针 + 可换出口） |
+| POST | `/admin/accounts/{id}/erase` | 抹除 | 删行 + 抹 token；`in_use` ⇒ **409** |
+| POST | `/admin/accounts` | 加账号 | ⚠️ **异步**，返回任务 id（O5②，预留） |
+| GET | `/admin/tasks/{id}` | 任务状态 | 加账号 / 解禁的进度 |
+| GET | `/admin/pool` | 池子状态 | 水位（当前/目标）、各状态计数、worker 统计、丢弃计数 |
+| GET | `/admin/capacity` | 总生图容量 | ⚠️ **必须带「额度采集时间」** |
+| GET | `/admin/usage` | 用量 | 当天 / 7 天 / 30 天 |
+| GET | `/admin/keys` | API Key 列表 | 只显示前缀 + 哈希前 8 位 |
+| POST | `/admin/keys` | 创建 API Key | ⚠️ **明文只显示一次** |
+| DELETE | `/admin/keys/{id}` | 吊销 | 软删 |
+| GET | `/admin/keys/{id}/usage` | 该 key 的用量 | |
 
 ---
 
