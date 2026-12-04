@@ -10,7 +10,18 @@
 
 `gptrgtry` 已经把「纯协议注册 / 登录 / 生图」三件事跑通了，并且把生图核心（`internal/imgapi`）、账号池（`internal/pool`）、网关层（`internal/gateway`）、访问令牌（`internal/token`）、用量落库（`internal/usage`）全都写完并测绿。
 
-但**没有可运行的网关入口**（`cmd/gateway` 不存在），也**没有账号入场的通路**（没有把账号清单导进池子的命令）。这两块是「库」到「服务」之间的最后一步。
+⚠️ **更正（2026-12-04 复核）**：起笔时以为「没有可运行的网关入口」，那是因为看的 master 分支。
+**worktree 分支上 `cmd/gateway` 是齐的**（801 行 main + import/token/usage/worker + 4000+ 行测试），
+子命令有 `serve` / `import` / `token` / `usage`；`cmd/control`（控制面客户端）、`internal/control`、`internal/cliconf` 也都在。
+⇒ **`cmd/gateway` 照抄不重写** —— v1 的改动只是**把装配时传进去的账号池实现换掉**（§6.12.1）。
+
+真正缺的只有三块：
+
+| 缺口 | 现状 | v1 要做的 |
+|---|---|---|
+| **账号入场** | `cmd/gateway import` 只吃**已经带 token 的 JSONL**；没有「邮箱+密码+TOTP 登录」这条路 | 新增 `gptimg2 login` 子命令（§5、§6.8） |
+| **取号模型** | `pool.Scheduler` 每次取号查 DB + DB 租约 | 换成**内存热池**（§6） |
+| **控制台** | 没有 Web 界面 | 新增 `internal/web`（§10） |
 
 `gptimg2` 是一个**新仓库**：把这些已验证的库搬过来，补齐入口与编排，做成一个能长期跑的服务。
 
@@ -19,15 +30,18 @@
 | 类别 | 包 | 规模 |
 |---|---|---|
 | **搬** | `browserfp` `fingerprint` `prooftoken` `turnstile` `so` `sentinel` `httpclient`(+`bogdanfinn`) `pkce` `totp` `auth` `proxy` `util` `imgapi` `pool`(+`sqlite`/`errmap`/`imgquota`/`authrefresh`) `token` `usage` `register` `mailbox`(+`mailclient`) | ≈ 43k 行（含测试） |
+| **搬（含 `cmd/gateway`）** | `browserfp` `fingerprint` `prooftoken` `turnstile` `so` `sentinel` `httpclient`(+`bogdanfinn`) `pkce` `totp` `auth` `proxy` `util` `imgapi` `pool`(+`sqlite`/`postgres`/`errmap`/`imgquota`/`authrefresh`) `token` `usage` `register` `mailbox`(+`mailclient`) `pgdsn` `cliconf` `control`(+`agent`/`master`) `gateway` `cmd/gateway` `cmd/control` | ≈ 56k 行（含测试） |
 | **不搬** | `cmd/regtest`（gptrgtry 自己的测试 CLI，与服务无关） | — |
-| **新写** | `internal/queue`（通用队列库）`internal/hotpool`（内存账号队列 + 补货器 + worker 通道）`internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令） | 全新 |
+| **新写** | `internal/queue`（通用队列库）`internal/hotpool`（内存账号队列 + 补货器 + worker 通道）`internal/app`（装配层）`internal/config` `internal/web`（控制台）`cmd/gptimg2`（单二进制 + 子命令，**从 `cmd/gateway` 改壳而来**） | 全新 |
 
 > `register` + `mailbox` 这轮补进来 —— 注册流程需要邮箱验证码（`mailbox` 走第三方邮件服务）。
 
 **搬运时的机械改动**（不涉及设计，只涉及文本）：
 
 - 模块名 `gptrgtry` → `gptimg2`；所有 import 路径 `gptrgtry/internal/…` → `gptimg2/internal/…`；
-- `go.mod` 重写：外部依赖只剩 `github.com/bogdanfinn/fhttp`、`github.com/bogdanfinn/tls-client`、`github.com/google/uuid`（`tiktoken-go` 若无人用则去掉）；
+- `go.mod` 重写：外部依赖保留 `github.com/bogdanfinn/fhttp`、`github.com/bogdanfinn/tls-client`、`github.com/google/uuid`、`github.com/pkoukk/tiktoken-go`（若无人用则去掉）、`modernc.org/sqlite`。
+  ⚠️ **Postgres 依赖（`jackc/pgx`）照留** —— `cmd/gateway` 的 `openPoolStore` / `openTokenStore` / `openUsageStore` 三处都有「DSN 非空 ⇒ Postgres」的分支，删它要连带改 3000+ 行测试。
+  **v1 默认走 SQLite**（DSN 留空 ⇒ SQLite 分支），Postgres 代码保留但开关不打开。
 - 拷进来的文件保持**原样**，不重排、不重构 —— 搬进来的第一件事是「测试全绿」，不是「顺手改好」。
 
 ### 1.2 新仓库的一个白捡好处
@@ -43,10 +57,10 @@ gptrgtry 里挂着的 `P0-8` / `X-1`「git 历史凭据残留」问题在这里�
 
 | 阶段 | 内容 |
 |---|---|
-| **0 · 底座** | 搬包 → 新模块；`cmd/gptimg2` 骨架；配置文件；`internal/app` 装配层；`serve` 能起来 |
-| **1 · 账号入场** | 注册 + 登录 + 粘性出口 + 指纹固定 → 落库。**「一号一 IP 一 指纹」的契约在这一步立住** |
-| **2 · 热池与生图闭环** | `internal/queue` 通用队列库 → 内存账号队列（快照）→ 补货器 → 续期/退场消费者 → 网关对外（多图拆分 + usage）→ 额度巡检 + 到期扫描 |
-| **3 · 代理库** | `internal/proxy` 扩成来源/分配/取用三层（`FuncProvider` + `FileAllocator` + resin/ipv6 有序多源） |
+| **0 · 底座** | 搬包（含 `cmd/gateway`）→ 新模块 → 改 import 路径 → **测试全绿**；`config/gateway.yaml` + 环境变量覆盖；`internal/config`；`internal/app` 装配层；`cmd/gptimg2` 改壳 |
+| **1 · 代理库** | `internal/proxy` 扩成来源/分配/取用三层（`FuncProvider` 动态身份 + `FileAllocator` + resin/ipv6 **有序多源降级**） |
+| **2 · 账号入场** | 清单解析（两种格式）→ 粘性出口 + 指纹固定 → **密码 + TOTP 登录** → 落库。**「一号一 IP 一 指纹」的契约在这一步立住** |
+| **3 · 热池与生图闭环** | `internal/queue` 通用队列库 → 内存账号队列（快照）→ 补货器 → 续期/退场消费者 + 定期巡查 + 看门狗 → 网关换池（多图拆分 + usage）|
 | **4' · 最小控制台** | web：账号列表 / 池状态 / 容量 / apikey 管理 / 加账号 / 禁用·解禁·抹除 |
 
 ### 2.2 v1 不包含（但技术方案已探明，见 §9）
