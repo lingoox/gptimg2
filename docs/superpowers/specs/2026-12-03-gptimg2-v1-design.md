@@ -214,22 +214,43 @@ email----password----totp_secret
                      │   水位目标 = 并发 × 2~3               │
                      └──────────────────────────────────────┘
                         ▲ 补货(从 SQLite 读)      │ 出队=领用
-                        │                        ▼
+                        │  ↓ 同时写 DB: fresh→in_use  ↓
    ┌────────────┐   定时器(1s)+事件触发    ┌──────────┐
    │  SQLite    │◀─────────────────────────│ 请求线程  │
    │  (真源)    │                          └──────────┘
    └────────────┘                                │
-        ▲                    401/403/429/额度/5xx │ 成功
-        │ 状态落回（异步）                          ▼
+        ▲                    401/403/429/额度/5xx │ 成功 / 策略拒绝
+        │ 状态落回（异步投递到 worker）             ▼
    ┌────────────────────────────────────────┐  归还队列
-   │ worker 通道（channel 投递）              │  (token 仍有效)
+   │ worker 通道（channel 投递）              │  + 投递「写回 fresh」
    │  ├─ 续期 worker：401 → 刷新 token       │
    │  │        成功 → 更新快照 + 直接回队列    │
    │  │        失败 → dead（落库，永不回池）   │
    │  └─ 退场 worker：403/429/额度/5xx       │
-   │           → 状态落回 SQLite，永不回队列    │
+   │           → 按状态机落状态，永不回队列     │
    └────────────────────────────────────────┘
 ```
+
+⚠️ **「进队列」与「出队」不是一回事**：
+
+| 时刻 | 内存 | SQLite |
+|---|---|---|
+| **加载进队列**（补货器） | 快照入队 | `fresh` → **`in_use`**（记「被本节点池子占着」） |
+| **出队领用** | 快照出队 | 不变（还是 `in_use`） |
+| **归还·成功 / 策略拒绝** | 快照回队列 | `in_use` → `fresh`（异步投递） |
+| **归还·401** | 快照丢弃 | `in_use` → `need_refresh`（投递续期 worker） |
+| **归还·403** | 快照丢弃 | `in_use` → `suspect` / `banned`（投递退场 worker） |
+| **归还·429** | 快照丢弃 | `in_use` → `cooldown`（投递退场 worker） |
+| **归还·额度用完** | 快照丢弃 | `in_use` → `quota_exhausted`（投递退场 worker） |
+
+⇒ **SQLite 里的 `in_use` = 「这个号被本节点的池子占着」**（在队列里排队 或 正在生图，都算占着）
+⇒ 控制台直接查 DB 就知道，**禁止一切写操作**。
+
+⚠️ **状态机不用改** —— `pool.Account.Step` 已经支持全部迁移：
+`TriggerLeased`(fresh→in_use) · `TriggerSuccess`/`TriggerContentPolicy`(in_use→fresh) ·
+`TriggerUnauthorized`(→need_refresh) · `TriggerRateLimited`(→cooldown) ·
+`TriggerForbidden`(→suspect/banned) · `TriggerQuotaExhausted`(→quota_exhausted) · `TriggerTransient`。
+唯一要留意：`Transition.ReleaseLease` 标志在 hotpool 下**没有 DB 租约可释放** ⇒ **忽略它**（不写租约列）。
 
 | 组件 | 职责 | 触发 |
 |---|---|---|
@@ -287,8 +308,9 @@ type Snapshot struct {
 
 ```
 水位不足（队列长度 < 并发 × 2~3）
-  → 从 SQLite 读一批「可用且 token 未过期」的账号
+  → 从 SQLite 读一批「可用且 token 未过期」的账号（status=fresh）
   → 逐个装配：指纹模板 + device_id + 出口代理 + per-account HTTP client
+  → **写 DB：fresh → in_use**（Step(TriggerLeased)）
   → 推入队列
 ```
 
@@ -300,6 +322,16 @@ type Snapshot struct {
 - ⚠️ **补不到号时要退避**：DB 里没有合格号（都过期 / 都死 / 都 quota_exhausted）时，别每 1s 都去查一遍。
   建议指数退避（1s → 2s → 4s → … → 30s 封顶），一旦补上就复位。
 
+#### 6.4.1 启动复位：把遗留的 `in_use` 放回 `fresh`
+
+进程崩溃时，DB 里会留下一批 `in_use` 的号（正在生图时崩的）⇒ **它们永远卡在 `in_use`，再也不会被捞进队列**。
+
+⇒ **启动时先把所有 `in_use` 复位为 `fresh`**（`Step(TriggerManualEnable)` 或直接 `SetStatus`）。
+
+**为什么安全**：本节点的上一个进程已经死了，没有任何请求在跑；多节点时**每个节点一个独立池子、号不共享** ⇒ 复位自己的 `in_use` 不会踩到别的节点。
+
+⚠️ **复位必须在补货器启动之前** —— 否则复位出来的号会和补货器捞到的号重复入队。
+
 ### 6.5 worker 通道（异步投递）
 
 请求线程**只投递不等**（不等 SQLite 写锁），状态落库由 worker 异步完成。
@@ -309,9 +341,25 @@ type Snapshot struct {
 | **续期 worker** | 401 的账号 | `refresh_token` 换新 token | 成功 ⇒ **更新快照 + 直接回队列**（它刚拿到新 token，是池里最好的号）；失败 ⇒ `dead`（落库，永不回池） |
 | **退场 worker** | 403 / 429 / 额度用完 / 5xx / 网络错 | 按状态机落状态 | `suspect` / `banned` / `cooldown` / `quota_exhausted`（落库，**不回队列**；到期后由补货器按准入条件重新捞） |
 
+**归还分流**（决定「快照回不回队列」+「DB 状态变成什么」）：
+
+| 结果 | 快照 | DB 状态 | 去哪 |
+|---|---|---|---|
+| 成功 | 回队列 | `in_use` → `fresh` | 投递「写回 fresh」 |
+| 策略拒绝（正文文案） | 回队列 | `in_use` → `fresh` | 同上（**账号没问题**） |
+| **401** | 丢弃 | `in_use` → `need_refresh` | **续期 worker** |
+| **403** | 丢弃 | `in_use` → `suspect` / `banned` | **退场 worker** |
+| **429** | 丢弃 | `in_use` → `cooldown` | **退场 worker** |
+| 额度用完 | 丢弃 | `in_use` → `quota_exhausted` | **退场 worker** |
+| 5xx / 网络错 | 丢弃 | `in_use` → `fresh`（状态不变） | **退场 worker**（只记 last_error） |
+
+⚠️ **续期 worker 要同时更新四处**：DB 的 access/refresh token + 两个过期时刻 · 队列快照的 token + 过期时刻。
+⚠️ **refresh token 每次刷新都轮换** —— 旧值立刻失效，必须覆盖（见 §6.10）。
+
 ⚠️ **策略拒绝（正文文案）不进任何 worker** —— 那是调用方的锅，不动账号，直接对外 400。
 
-⚠️ **控制台会看到瞬时不一致**：请求线程投递到 worker 到 worker 落库之间有毫秒级延迟。控制台读**数据库**，看到的可能比内存队列慢一拍。
+⚠️ **控制台会看到瞬时不一致**：请求线程投递到 worker 到 worker 落库之间有毫秒级延迟。
+⚠️ **成功归还也是异步写** ⇒ 刚还回队列的号在 DB 里还短暂是 `in_use` ⇒ 控制台会显示它「使用中」、拒绝写操作。**这是有意的**（宁可暂时不可操作，也不要在 DB 里写出一个「看起来空闲、实际在队列里」的状态）。
 
 ### 6.6 通用队列库 `internal/queue`
 
@@ -396,54 +444,6 @@ func (q *Queue[T]) Close() error                             // 唤醒全部等�
 **人工解禁 `banned` 号不能直接回队列** —— 它当初被封很可能是**它的出口 IP 被牵连**了；直接回池，它绑着同一个出口，大概率再死一次。
 ⇒ 解禁 = **先 refresh 探针验证 + 允许换一条新出口**，再让补货器捞。
 
-### 6.12 与 gptrgtry 现有实现的差异
-
-| 组件 | gptrgtry 现状 | v1 |
-|---|---|---|
-| 取号 | `pool.Scheduler.Acquire` → **每次查 DB** + DB 租约 | **内存队列出队**，不查 DB |
-| 缓存 | `pool.Loader` 明确**不缓存**（怕状态陈旧） | **内存热池**，快照 + 出队校验 |
-| `pool.Scheduler` / `pool.Loader` | 已测绿 | **v1 完全不用**（见下） |
-| 状态落库 | 请求线程同步 `ReleaseLease` | **异步投递到 worker** |
-| token 过期时刻 | DB 里没有 | 新增 `access_token_expires_at` / `refresh_token_earliest_refresh_at` / `refresh_token_expires_at` |
-| 候选查询 | `ListCandidates(limit)`（只按 status 过滤） | 新增 `ListLoadable(limit)`：**fresh + token 未过期 + 按 `used_count` 升序** |
-
-#### 6.12.1 为什么 `pool.Scheduler` 彻底不用了
-
-**部署前提**：**不存在多节点共用同一个号** —— 多节点时**每个节点有独立的账号池**（账号不跨节点共享，幂等由运营保证）。
-
-⇒ **DB 租约要解决的问题（跨进程共享「谁占着谁」）根本不存在**。
-⇒ `pool.Scheduler` / `pool.Store` 的 `AcquireLease` / `RenewLease` / `ReleaseLease` / `ReclaimExpiredLeases` 在 v1 **全部不接线**。
-⇒ 代码**保留在仓库里不删**（已测绿的资产），但**不构造、不调用**。`pool.Store` 里租约那套原语留着不动，将来若真要跨节点共享账号池时直接用。
-
-⚠️ **但 `gateway.AccountPool` 接口照旧满足** —— Go 的接口是结构化的，hotpool 与 Scheduler 的方法签名逐字相同：
-
-```go
-type AccountPool interface {
-    Acquire(ctx context.Context, candidates []int64) (pool.Lease, error)
-    Release(ctx context.Context, lease pool.Lease, trigger pool.Trigger, params pool.Params) (pool.Transition, error)
-}
-```
-
-⇒ **v1 只是把装配时传进去的那个实现换掉**（`pool.NewScheduler(...)` → `hotpool.New(...)`），
-**网关层 / 限流 / 白名单 / 令牌 / usage / 多图拆分 —— 一行都不用改**。
-
-⚠️ `Acquire(ctx, candidates)` 的 `candidates` 参数在生产路径上**永远是 nil**（gateway 只有一处调用 `Acquire(ctx, nil)`）；hotpool 实现可忽略它。
-
-#### 6.12.2 hotpool 独有的两个坑（v1 必须处理）
-
-**坑 1 · 进程崩溃时，在途的号在 DB 里还是 `fresh`**
-
-hotpool 不落 `in_use` 状态（那是 DB 租约干的事）⇒ 崩溃瞬间正在生图的那几个号，DB 里仍是 `fresh` ⇒ 重启后补货器会重新捞它们。
-
-- **单机**：请求也一起死了 ⇒ 没有重复使用问题 ⇒ **反而是好事**（自动恢复，不用人工捞尸）
-- **多节点**：每个节点池子独立、号不共享 ⇒ **也不会冲突** ⇒ 坑不存在
-
-**坑 2 · 内存快照与 DB 脱节**
-
-DB 里被禁用的号，队列里可能还有快照 ⇒ 控制台禁用必须**立即 `RemoveByID` 摘除**（这是 `internal/queue` 要多一个方法的原因）。
-反向：DB 里被别的进程改的状态，队列不知道 ⇒ 出队时的 token 有效期校验是第一道防线，401 是第二道。
-
-
 ### 6.10 token 有效期与续期策略
 
 **三个时间都要记**（新增两列）：
@@ -474,36 +474,92 @@ DB 里被禁用的号，队列里可能还有快照 ⇒ 控制台禁用必须**�
 ⚠️ **放置超过 ~9 天的号，refresh token 会失效** ⇒ 只能重新登录（会吊销该账号其它会话的 token）。
 ⇒ 续期 worker 的 24h 提前量同时也是「不让账号闲置」的机制。
 
-### 6.11 在用状态可见（在队列里 / 在使用中）
+### 6.11 在用状态可见（被池子占着的号）
 
-hotpool 维护两个内存集合：
+**SQLite 的 `status = in_use` 就是「这个号被本节点的池子占着」** —— 在队列里排队、或正在生图，都算占着。
 
-| 集合 | 含义 | 谁改 |
+⇒ **控制台直接查 DB 就知道**，不需要读内存集合，也不需要额外的列。
+
+| 位置 | 含义 | 谁改 |
 |---|---|---|
-| `queued` | 在队列里，等着被领用 | 补货器入队 / 出队时移除 |
-| `inFlight` | 已出队，正在处理请求 | 出队时加入 / 归还时移除 |
+| **DB `status=in_use`** | 被本节点池子占着 | 补货器加载进队列时写入；worker 落状态时改掉 |
+| 内存 `queued` | 在队列里排队（内部用，区分「排着」与「在跑」） | 补货器入队 / 出队移除 |
+| 内存 `inFlight` | 正在处理请求（内部用） | 出队加入 / 归还移除 |
 
-⚠️ **这是进程内状态，控制台必须读它，不能只读 DB**（DB 里没有 `in_use` 这个状态 —— hotpool 不落 `in_use`）。
-
-**控制台账号列表** = DB 数据 + 这两个内存标记：
+**控制台账号列表** = DB 数据 + 两个内存标记（内部区分用，对外可以合并成「使用中」）：
 
 | 标记 | 含义 |
 |---|---|
-| `in_queue` | 在队列里（热池中） |
-| `in_use` | 正在处理请求 |
+| `in_use` | 被池子占着（DB 里 `status=in_use`） |
+| `in_queue` / `in_flight` | 细分：在队列里排队 / 正在处理请求（进程内状态，只对本节点有效） |
 
-**写操作的约束**：
+**写操作的约束**（一律按 DB 的 `in_use` 判定）：
 
-| 操作 | 队列里 | 使用中 | 不在队列 |
-|---|---|---|---|
-| 禁用 | 落 DB `disabled` + `RemoveByID` 摘除 | ❌ **拒绝**（409） | 落 DB `disabled` |
-| 解禁 | 落 DB `fresh`（补货器会捞） | ❌ 拒绝 | 落 DB `fresh` |
-| 抹除 | 落 DB `disabled` + 摘除 | ❌ **拒绝**（409） | 删行 + 抹 token |
-| 重新导入（换 token） | 落 DB + 更新快照 | ❌ **拒绝**（409） | 落 DB |
+| 操作 | `in_use`（被占着） | 不在池子里 |
+|---|---|---|
+| 禁用 | ❌ **拒绝**（409 Conflict） | 落 DB `disabled` |
+| 解禁 | ❌ 拒绝 | 落 DB `fresh`（补货器会捞） |
+| 抹除 | ❌ **拒绝**（409） | 删行 + 抹 token |
+| 重新导入（换 token） | ❌ **拒绝**（409） | 落 DB |
 
-⚠️ **使用中的号一律拒绝写操作** —— 正在生图的号被禁用/抹掉，会让这次请求拿着一个已被判定不可用的账号继续跑。
+⚠️ **正在生图的号被禁用/抹掉，等于让这次请求拿着一个已被判定不可用的账号继续跑** ⇒ 一律拒绝。
+⚠️ **「禁用一个在队列里排着的号」也被拒**（它在 DB 里就是 `in_use`）—— 这是有意的：
+先让它用完这一轮归还，之后它就出队列了，再禁用。
 
 ---
+
+### 6.12 与 gptrgtry 现有实现的差异
+
+| 组件 | gptrgtry 现状 | v1 |
+|---|---|---|
+| 取号 | `pool.Scheduler.Acquire` → **每次查 DB** + DB 租约 | **内存队列出队**，不查 DB |
+| 缓存 | `pool.Loader` 明确**不缓存**（怕状态陈旧） | **内存热池**，快照 + 出队校验 |
+| `pool.Scheduler` / `pool.Loader` | 已测绿 | **v1 完全不用**（见 §6.12.1） |
+| 「谁占着谁」 | DB 租约（`lease_token` + `lease_expires_at`） | **DB 的 `status=in_use`**（无租约列、无 TTL） |
+| 状态落库 | 请求线程同步 `ReleaseLease` | **异步投递到 worker**；成功归还也异步写回 `fresh` |
+| token 过期时刻 | DB 里没有 | 新增 `access_token_expires_at` / `refresh_token_earliest_refresh_at` / `refresh_token_expires_at` |
+| 候选查询 | `ListCandidates(limit)`（只按 status 过滤） | 新增 `ListLoadable(limit)`：**fresh + token 未过期 + 按 `used_count` 升序** |
+| 崩溃恢复 | 租约到期自动回收（`ReclaimExpiredLeases`） | **启动时把 `in_use` 复位为 `fresh`** |
+
+#### 6.12.1 为什么 `pool.Scheduler` 彻底不用了
+
+**部署前提**：**不存在多节点共用同一个号** —— 多节点时**每个节点有独立的账号池**（账号不跨节点共享，幂等由运营保证）。
+
+⇒ **DB 租约要解决的问题（跨进程共享「谁占着谁」）根本不存在**。
+⇒ `pool.Scheduler` / `pool.Store` 的 `AcquireLease` / `RenewLease` / `ReleaseLease` / `ReclaimExpiredLeases` 在 v1 **全部不接线**。
+⇒ 代码**保留在仓库里不删**（已测绿的资产），但**不构造、不调用**。`pool.Store` 里租约那套原语留着不动，将来若真要跨节点共享账号池时直接用。
+
+⚠️ **但 `gateway.AccountPool` 接口照旧满足** —— Go 的接口是结构化的，hotpool 与 Scheduler 的方法签名逐字相同：
+
+```go
+type AccountPool interface {
+    Acquire(ctx context.Context, candidates []int64) (pool.Lease, error)
+    Release(ctx context.Context, lease pool.Lease, trigger pool.Trigger, params pool.Params) (pool.Transition, error)
+}
+```
+
+⇒ **v1 只是把装配时传进去的那个实现换掉**（`pool.NewScheduler(...)` → `hotpool.New(...)`），
+**网关层 / 限流 / 白名单 / 令牌 / usage / 多图拆分 —— 一行都不用改**。
+
+⚠️ `Acquire(ctx, candidates)` 的 `candidates` 参数在生产路径上**永远是 nil**（gateway 只有一处调用 `Acquire(ctx, nil)`）；hotpool 实现可忽略它。
+
+#### 6.12.2 hotpool 独有的坑（v1 必须处理）
+
+**坑 1 · 进程崩溃时，DB 里留下一批 `in_use` 的号**
+
+崩溃瞬间正在生图的那几个号，DB 里是 `in_use` ⇒ 它们再也不会被捞进队列（补货器只捞 `fresh`）。
+
+⇒ **启动时复位**：把所有 `in_use` 改回 `fresh`（见 §6.4.1）。
+安全，因为本节点的上一个进程已经死了，没有任何请求在跑；多节点时每个节点池子独立、号不共享。
+
+**坑 2 · 内存快照与 DB 脱节**
+
+DB 里被禁用的号，队列里可能还有快照。
+⇒ 但注意：**禁用操作被「`in_use` 拒绝」挡住了** —— 能被禁用的号一定不在队列里 ⇒ **不会出现「禁用了却还在队列里」的情况**。
+⇒ 反向：DB 里被别的进程改的状态，队列不知道 ⇒ 出队时的 token 有效期校验是第一道防线，401 是第二道。
+
+⚠️ **例外**：`internal/queue` 的 `RemoveByID` 仍要保留 —— 用于「解封 / 换出口 / 强制摘除」这类需要立刻把号从热池里拿走的操作。
+
 
 ## 7. 网关对外
 
